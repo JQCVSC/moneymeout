@@ -1,4 +1,4 @@
-import React, { createContext, useState, ReactNode, useCallback, useEffect } from 'react';
+import React, { createContext, useState, useRef, ReactNode, useCallback, useEffect } from 'react';
 import { User, CreatorProfile } from '../types';
 import { 
     onAuthStateChanged,
@@ -53,27 +53,10 @@ interface FirestoreErrorInfo {
   }
 }
 
-function handleFirestoreError(error: unknown, operationType: OperationType, path: string | null) {
-  const errInfo: FirestoreErrorInfo = {
-    error: error instanceof Error ? error.message : String(error),
-    authInfo: {
-      userId: auth.currentUser?.uid,
-      email: auth.currentUser?.email,
-      emailVerified: auth.currentUser?.emailVerified,
-      isAnonymous: auth.currentUser?.isAnonymous,
-      tenantId: auth.currentUser?.tenantId,
-      providerInfo: auth.currentUser?.providerData.map(provider => ({
-        providerId: provider.providerId,
-        displayName: provider.displayName,
-        email: provider.email,
-        photoUrl: provider.photoURL
-      })) || []
-    },
-    operationType,
-    path
-  }
-  console.error('Firestore Error: ', JSON.stringify(errInfo));
-  throw new Error(JSON.stringify(errInfo));
+function handleFirestoreError(error: unknown, operationType: OperationType, path: string | null): never {
+  const message = error instanceof Error ? error.message : String(error);
+  console.error(`Firestore Error [${operationType} on ${path}]:`, message, error);
+  throw new Error(message);
 }
 
 interface AuthContextType {
@@ -95,16 +78,33 @@ interface AuthProviderProps {
 }
 
 const sanitizeCreatorProfile = (profile: CreatorProfile): CreatorProfile => {
-    // This function creates a new, clean object to avoid any potential complex objects or methods
-    // from being passed into the state or database.
+    let avatarUrl = (profile.avatarUrl || '').trim();
+    if (avatarUrl.startsWith('//')) {
+        avatarUrl = 'https:' + avatarUrl;
+    }
+    if (!avatarUrl.startsWith('http://') && !avatarUrl.startsWith('https://')) {
+        avatarUrl = '';
+    }
+
+    let bannerUrl = (profile.bannerUrl || '').trim();
+    if (bannerUrl.startsWith('//')) {
+        bannerUrl = 'https:' + bannerUrl;
+    }
+    if (!bannerUrl.startsWith('http://') && !bannerUrl.startsWith('https://')) {
+        bannerUrl = '';
+    }
+
+    const rawHandle = (profile.handle || '').trim();
+    const handleWithAt = rawHandle.startsWith('@') ? rawHandle : (rawHandle ? `@${rawHandle}` : '@creator');
+
     const cleanProfile: CreatorProfile = {
-        id: profile.id,
-        name: profile.name,
-        handle: profile.handle,
-        subscribers: profile.subscribers || 0,
-        description: profile.description || '',
-        avatarUrl: profile.avatarUrl || '',
-        bannerUrl: profile.bannerUrl || '',
+        id: (profile.id || '').trim().slice(0, 128),
+        name: (profile.name || 'Creator').trim().slice(0, 100),
+        handle: handleWithAt.slice(0, 50),
+        subscribers: typeof profile.subscribers === 'number' && !isNaN(profile.subscribers) ? Math.max(0, profile.subscribers) : 0,
+        description: (profile.description || '').slice(0, 5000),
+        avatarUrl,
+        bannerUrl,
         balance: 0, // Always initialize balance to 0 for new claims
     };
     return cleanProfile;
@@ -114,42 +114,76 @@ const sanitizeCreatorProfile = (profile: CreatorProfile): CreatorProfile => {
 export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
   const [user, setUser] = useState<User | null>(null);
   const [isLoading, setIsLoading] = useState(true);
+  const isAuthActionInProgressRef = useRef(false);
 
   const fetchUserDocument = async (firebaseUser: FirebaseUser): Promise<User | null> => {
       const path = `users/${firebaseUser.uid}`;
       try {
           const userRef = doc(db, 'users', firebaseUser.uid);
-          const userSnap = await getDoc(userRef);
+          let userSnap = await getDoc(userRef);
+          
+          // If document doesn't exist yet, retry once after 600ms (in case of replication lag or in-flight creation)
+          if (!userSnap.exists()) {
+              await new Promise(resolve => setTimeout(resolve, 600));
+              userSnap = await getDoc(userRef);
+          }
+
           if (userSnap.exists()) {
             return userSnap.data() as User;
           } else {
-            // This case should ideally not be hit in normal login flow, but as a fallback.
-            console.warn("No user document found for uid:", firebaseUser.uid);
-            return null;
+            // Auto-heal: If user is authenticated in Firebase Auth but has no document in Firestore,
+            // construct and create the baseline user document so they aren't permanently locked out.
+            const userEmail = (firebaseUser.email || '').trim();
+            const fallbackName = firebaseUser.displayName || (userEmail ? userEmail.split('@')[0] : 'User');
+            const baseUser: User = {
+                uid: firebaseUser.uid,
+                email: userEmail,
+                name: fallbackName.slice(0, 100),
+            };
+            try {
+                await setDoc(userRef, baseUser);
+                console.log("Auto-created baseline user document for uid:", firebaseUser.uid);
+                return baseUser;
+            } catch (createErr) {
+                console.warn("Could not auto-create user document:", createErr);
+                return null;
+            }
           }
       } catch (error) {
-          handleFirestoreError(error, OperationType.GET, path);
+          console.error("fetchUserDocument error on path", path, error);
           return null;
       }
   };
 
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (firebaseUser: FirebaseUser | null) => {
+        // If an explicit sign-in / sign-up action is actively processing, skip this listener pass
+        // to prevent premature nullification or race condition overwrites.
+        if (isAuthActionInProgressRef.current) {
+            return;
+        }
+
         setIsLoading(true);
         if (firebaseUser) {
             const userDoc = await fetchUserDocument(firebaseUser);
-            // If userDoc is null (e.g., signup failed halfway), they'll be treated as logged out.
-            setUser(userDoc); 
+            if (!isAuthActionInProgressRef.current) {
+                setUser(userDoc);
+            }
         } else {
-            setUser(null);
+            if (!isAuthActionInProgressRef.current) {
+                setUser(null);
+            }
         }
-        setIsLoading(false);
+        if (!isAuthActionInProgressRef.current) {
+            setIsLoading(false);
+        }
     });
 
     return () => unsubscribe();
   }, []);
 
   const login = async (email: string, pass: string): Promise<{success: boolean, error?: string, code?: string}> => {
+    isAuthActionInProgressRef.current = true;
     setIsLoading(true);
     try {
         const userCredential = await signInWithEmailAndPassword(auth, email, pass);
@@ -160,16 +194,18 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
             setIsLoading(false);
             return { success: true };
         } else {
-            // This can happen if the user document was never created on signup
             throw new Error("User profile not found. Please contact support.");
         }
     } catch (error: any) {
         setIsLoading(false);
         return { success: false, error: error.message, code: error.code };
+    } finally {
+        isAuthActionInProgressRef.current = false;
     }
   };
   
   const signup = async (name: string, email: string, pass: string, claimedCreator?: CreatorProfile): Promise<{success: boolean, error?: string}> => {
+    isAuthActionInProgressRef.current = true;
     setIsLoading(true);
     try {
         const userCredential = await createUserWithEmailAndPassword(auth, email, pass);
@@ -177,10 +213,12 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
         if (firebaseUser) {
             await updateProfile(firebaseUser, { displayName: name });
             
+            const sanitizedName = (name || 'User').trim().slice(0, 100);
+            const userEmail = (firebaseUser.email || email || '').trim();
             const newUser: User = {
                 uid: firebaseUser.uid,
-                email: firebaseUser.email,
-                name,
+                email: userEmail,
+                name: sanitizedName,
             };
 
             if (claimedCreator) {
@@ -188,7 +226,7 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
                 const creatorRef = doc(db, 'creators', claimedCreator.id);
                 const creatorSnap = await getDoc(creatorRef);
                 if (creatorSnap.exists() && creatorSnap.data()?.ownerUid && creatorSnap.data()?.ownerUid !== firebaseUser.uid) {
-                    throw new Error("This creator is already claimed by another user.");
+                    throw new Error("This creator channel is already claimed by another user.");
                 }
 
                 newUser.claimedCreator = sanitizeCreatorProfile(claimedCreator);
@@ -203,19 +241,19 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
             }
 
             // 2. Initialize creator document SECOND (after user profile is created)
-            if (claimedCreator) {
+            if (claimedCreator && newUser.claimedCreator) {
                 try {
                     const creatorRef = doc(db, 'creators', claimedCreator.id);
                     const creatorPayload: Record<string, any> = {
                         ownerUid: firebaseUser.uid,
-                        name: claimedCreator.name,
-                        handle: claimedCreator.handle,
+                        name: newUser.claimedCreator.name,
+                        handle: newUser.claimedCreator.handle,
                     };
-                    if (claimedCreator.avatarUrl && (claimedCreator.avatarUrl.startsWith('http://') || claimedCreator.avatarUrl.startsWith('https://'))) {
-                        creatorPayload.avatarUrl = claimedCreator.avatarUrl;
+                    if (newUser.claimedCreator.avatarUrl) {
+                        creatorPayload.avatarUrl = newUser.claimedCreator.avatarUrl;
                     }
-                    if (claimedCreator.bannerUrl && (claimedCreator.bannerUrl.startsWith('http://') || claimedCreator.bannerUrl.startsWith('https://'))) {
-                        creatorPayload.bannerUrl = claimedCreator.bannerUrl;
+                    if (newUser.claimedCreator.bannerUrl) {
+                        creatorPayload.bannerUrl = newUser.claimedCreator.bannerUrl;
                     }
 
                     await setDoc(creatorRef, creatorPayload, { merge: true });
@@ -230,11 +268,14 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
         return { success: true };
     } catch (error: any) {
         setIsLoading(false);
-         return { success: false, error: error.message };
+        return { success: false, error: error.message };
+    } finally {
+        isAuthActionInProgressRef.current = false;
     }
   };
 
   const signInWithGoogle = async (claimedCreator?: CreatorProfile): Promise<{success: boolean, error?: string}> => {
+    isAuthActionInProgressRef.current = true;
     setIsLoading(true);
     try {
         const result = await signInWithPopup(auth, googleProvider);
@@ -250,20 +291,23 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
         }
         
         let finalUser: User;
+        const userEmail = (firebaseUser.email || '').trim();
+        const rawName = firebaseUser.displayName || (userEmail ? userEmail.split('@')[0] : 'Creator');
+        const userName = rawName.trim().slice(0, 100);
 
         if (!docSnap?.exists()) {
             // First time signing in with Google. If they are claiming a channel, sanitize it.
             finalUser = {
                 uid: firebaseUser.uid,
-                name: firebaseUser.displayName,
-                email: firebaseUser.email,
+                name: userName,
+                email: userEmail,
             };
             if (claimedCreator) {
                 // Check if creator is already claimed
                 const creatorRef = doc(db, 'creators', claimedCreator.id);
                 const creatorSnap = await getDoc(creatorRef);
                 if (creatorSnap.exists() && creatorSnap.data()?.ownerUid && creatorSnap.data()?.ownerUid !== firebaseUser.uid) {
-                    throw new Error("This creator is already claimed by another user.");
+                    throw new Error("This creator channel is already claimed by another user.");
                 }
 
                 finalUser.claimedCreator = sanitizeCreatorProfile(claimedCreator);
@@ -277,19 +321,19 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
             }
 
             // 2. Initialize creator document SECOND
-            if (claimedCreator) {
+            if (claimedCreator && finalUser.claimedCreator) {
                 try {
                     const creatorRef = doc(db, 'creators', claimedCreator.id);
                     const creatorPayload: Record<string, any> = {
                         ownerUid: firebaseUser.uid,
-                        name: claimedCreator.name,
-                        handle: claimedCreator.handle,
+                        name: finalUser.claimedCreator.name,
+                        handle: finalUser.claimedCreator.handle,
                     };
-                    if (claimedCreator.avatarUrl && (claimedCreator.avatarUrl.startsWith('http://') || claimedCreator.avatarUrl.startsWith('https://'))) {
-                        creatorPayload.avatarUrl = claimedCreator.avatarUrl;
+                    if (finalUser.claimedCreator.avatarUrl) {
+                        creatorPayload.avatarUrl = finalUser.claimedCreator.avatarUrl;
                     }
-                    if (claimedCreator.bannerUrl && (claimedCreator.bannerUrl.startsWith('http://') || claimedCreator.bannerUrl.startsWith('https://'))) {
-                        creatorPayload.bannerUrl = claimedCreator.bannerUrl;
+                    if (finalUser.claimedCreator.bannerUrl) {
+                        creatorPayload.bannerUrl = finalUser.claimedCreator.bannerUrl;
                     }
 
                     await setDoc(creatorRef, creatorPayload, { merge: true });
@@ -299,54 +343,56 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
             }
         } else {
             const existingUser = docSnap.data() as User;
-             // Existing Google user, now claiming a channel. Sanitize before updating.
-             if (claimedCreator && !existingUser.claimedCreator) {
-                 // Check if creator is already claimed
-                 const creatorId = claimedCreator.id;
-                 const creatorRef = doc(db, 'creators', creatorId);
-                 const creatorSnap = await getDoc(creatorRef);
-                 if (creatorSnap.exists() && creatorSnap.data()?.ownerUid && creatorSnap.data()?.ownerUid !== firebaseUser.uid) {
-                     throw new Error("This creator is already claimed by another user.");
-                 }
+            finalUser = { ...existingUser };
 
-                 const sanitizedCreator = sanitizeCreatorProfile(claimedCreator);
-                 const updateData = { claimedCreator: sanitizedCreator };
-                 try {
-                     await updateDoc(userRef, updateData);
-                 } catch (error) {
-                     handleFirestoreError(error, OperationType.WRITE, path);
-                 }
+            // Existing Google user, now claiming or updating channel.
+            if (claimedCreator) {
+                const creatorId = claimedCreator.id;
+                const creatorRef = doc(db, 'creators', creatorId);
+                const creatorSnap = await getDoc(creatorRef);
+                if (creatorSnap.exists() && creatorSnap.data()?.ownerUid && creatorSnap.data()?.ownerUid !== firebaseUser.uid) {
+                    throw new Error("This creator channel is already claimed by another user.");
+                }
 
-                 // Initialize creator document
-                 try {
-                     const creatorPayload: Record<string, any> = {
+                const sanitizedCreator = sanitizeCreatorProfile(claimedCreator);
+                const updateData = { claimedCreator: sanitizedCreator };
+                try {
+                    await updateDoc(userRef, updateData);
+                } catch (error) {
+                    handleFirestoreError(error, OperationType.WRITE, path);
+                }
+
+                // Initialize creator document
+                try {
+                    const creatorPayload: Record<string, any> = {
                         ownerUid: firebaseUser.uid,
-                        name: claimedCreator.name,
-                        handle: claimedCreator.handle,
-                     };
-                     if (claimedCreator.avatarUrl && (claimedCreator.avatarUrl.startsWith('http://') || claimedCreator.avatarUrl.startsWith('https://'))) {
-                         creatorPayload.avatarUrl = claimedCreator.avatarUrl;
-                     }
-                     if (claimedCreator.bannerUrl && (claimedCreator.bannerUrl.startsWith('http://') || claimedCreator.bannerUrl.startsWith('https://'))) {
-                         creatorPayload.bannerUrl = claimedCreator.bannerUrl;
-                     }
+                        name: sanitizedCreator.name,
+                        handle: sanitizedCreator.handle,
+                    };
+                    if (sanitizedCreator.avatarUrl) {
+                        creatorPayload.avatarUrl = sanitizedCreator.avatarUrl;
+                    }
+                    if (sanitizedCreator.bannerUrl) {
+                        creatorPayload.bannerUrl = sanitizedCreator.bannerUrl;
+                    }
 
-                     await setDoc(creatorRef, creatorPayload, { merge: true });
-                 } catch (creatorErr) {
-                     console.warn("Non-fatal creator document sync error during existing Google user claim:", creatorErr);
-                 }
+                    await setDoc(creatorRef, creatorPayload, { merge: true });
+                } catch (creatorErr) {
+                    console.warn("Non-fatal creator document sync error during existing Google user claim:", creatorErr);
+                }
 
-                 finalUser = { ...existingUser, ...updateData };
-             } else {
-                 finalUser = existingUser;
-             }
+                finalUser = { ...existingUser, ...updateData };
+            }
         }
         setUser(finalUser);
         setIsLoading(false);
         return { success: true };
     } catch (error: any) {
         setIsLoading(false);
-        return { success: false, error: error.message };
+        console.error("signInWithGoogle error:", error);
+        return { success: false, error: error.message || "Google sign-in failed. Please try again." };
+    } finally {
+        isAuthActionInProgressRef.current = false;
     }
   };
   

@@ -59,6 +59,7 @@ service cloud.firestore {
           && isValidEmail(data.email)
           && data.email.size() <= 256
           && (!('name' in data)
+              || data.name == null
               || (data.name is string
                   && data.name.size() <= 100))
           && (!('role' in data)
@@ -84,11 +85,14 @@ service cloud.firestore {
           && (!('subscribers' in profile)
               || profile.subscribers is number)
           && (!('description' in profile)
+              || profile.description == null
               || (profile.description is string
-                  && profile.description.size() <= 2000))
+                  && profile.description.size() <= 5000))
           && (!('avatarUrl' in profile)
+              || profile.avatarUrl == null
               || isValidUrl(profile.avatarUrl))
           && (!('bannerUrl' in profile)
+              || profile.bannerUrl == null
               || isValidUrl(profile.bannerUrl))
           && (!('balance' in profile)
               || (profile.balance is number

@@ -18,7 +18,7 @@ const SignUpPage: React.FC<SignUpPageProps> = ({ navigateTo }) => {
   const [isCreator, setIsCreator] = useState(true);
   const [error, setError] = useState('');
   const [isGoogleLoading, setIsGoogleLoading] = useState(false);
-  const { signInWithGoogle } = useAuth();
+  const { signInWithGoogle, user, isAuthenticated } = useAuth();
   
   const [searchQuery, setSearchQuery] = useState('');
   const [isSearching, setIsSearching] = useState(false);
@@ -53,13 +53,18 @@ const SignUpPage: React.FC<SignUpPageProps> = ({ navigateTo }) => {
     }
     setError('');
     setIsGoogleLoading(true);
-    const result = await signInWithGoogle(isCreator ? (selectedCreator || undefined) : undefined);
-    if(result.success) {
-        navigateTo('dashboard');
-    } else {
-        setError(result.error || 'Could not sign up with Google. Please try again.');
+    try {
+      const result = await signInWithGoogle(isCreator ? (selectedCreator || undefined) : undefined);
+      if (result.success) {
+          navigateTo('dashboard');
+      } else {
+          setError(result.error || 'Could not complete Google sign-up. Please try again.');
+      }
+    } catch (err: any) {
+      setError(err?.message || 'An unexpected error occurred. Please try again.');
+    } finally {
+      setIsGoogleLoading(false);
     }
-    setIsGoogleLoading(false);
   };
 
   return (
@@ -103,126 +108,159 @@ const SignUpPage: React.FC<SignUpPageProps> = ({ navigateTo }) => {
             {isCreator ? 'Let your fans support you directly on Money Me Out.' : 'Join Money Me Out to communicate payments to creators.'}
           </p>
           
-          <div className="space-y-6">
-            {/* Step 1: Claim Channel (Only for Creators) */}
-            {isCreator && (
-              <fieldset className="space-y-3">
-                  <div className="flex items-center justify-between border-b border-white/10 pb-2.5">
-                    <legend className="text-xs sm:text-sm font-bold uppercase tracking-wider text-slate-300 flex items-center gap-2">
-                      <span className={`w-5 h-5 rounded-full flex items-center justify-center text-xs font-black ${selectedCreator ? 'bg-emerald-500 text-black' : 'bg-white/10 text-white'}`}>
-                        {selectedCreator ? '✓' : '1'}
-                      </span>
-                      Find Your Channel
-                    </legend>
-                    {selectedCreator && (
-                      <span className="text-xs font-semibold text-emerald-400 bg-emerald-500/10 px-2.5 py-0.5 rounded-full border border-emerald-500/20">
-                        Channel Linked
-                      </span>
-                    )}
+          {isAuthenticated && user?.claimedCreator ? (
+            <div className="text-center py-6 space-y-4">
+              <div className="bg-emerald-500/10 border border-emerald-500/30 rounded-2xl p-5 text-left">
+                <p className="text-emerald-400 font-bold mb-1 flex items-center gap-2">
+                  <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse"></span>
+                  Already Signed In as Creator
+                </p>
+                <p className="text-slate-300 text-sm">
+                  You are signed in as <span className="text-white font-semibold">{user.name}</span> with claimed channel <span className="text-emerald-400 font-semibold">{user.claimedCreator.name}</span>.
+                </p>
+              </div>
+              <Button 
+                onClick={() => navigateTo('dashboard')} 
+                variant="primary" 
+                className="w-full !py-4 !text-base !font-bold rounded-xl shadow-lg !bg-emerald-500 !text-black hover:!bg-emerald-400 hover:scale-[1.01] active:scale-95 transition-all"
+              >
+                Go to Creator Dashboard →
+              </Button>
+            </div>
+          ) : (
+            <div className="space-y-6">
+              {isAuthenticated && user && (
+                <div className="bg-white/5 border border-white/10 rounded-2xl p-4 text-xs sm:text-sm text-slate-300 flex items-center justify-between">
+                  <div>
+                    <span className="text-slate-400 block text-xs">Signed in as</span>
+                    <span className="text-white font-semibold">{user.name || user.email}</span>
                   </div>
-                  
-                  {selectedCreator ? (
-                      <div className="bg-emerald-500/10 border border-emerald-500/30 rounded-2xl p-4 sm:p-5 text-center relative overflow-hidden">
-                          <div className="flex items-center gap-3 justify-center">
-                              <img src={selectedCreator.avatarUrl} className="w-12 h-12 rounded-full ring-2 ring-emerald-500/50 object-cover bg-slate-800" alt="" referrerPolicy="no-referrer" />
-                              <div className="text-left">
-                                <span className="font-bold text-white text-lg block leading-tight">{selectedCreator.name}</span>
-                                <span className="text-xs text-emerald-400 font-medium">{selectedCreator.handle}</span>
-                              </div>
-                          </div>
+                  <span className="text-xs font-semibold text-emerald-400 bg-emerald-500/10 px-2.5 py-1 rounded-full border border-emerald-500/20">
+                    Account Ready
+                  </span>
+                </div>
+              )}
+
+              {/* Step 1: Claim Channel (Only for Creators) */}
+              {isCreator && (
+                <fieldset className="space-y-3">
+                    <div className="flex items-center justify-between border-b border-white/10 pb-2.5">
+                      <legend className="text-xs sm:text-sm font-bold uppercase tracking-wider text-slate-300 flex items-center gap-2">
+                        <span className={`w-5 h-5 rounded-full flex items-center justify-center text-xs font-black ${selectedCreator ? 'bg-emerald-500 text-black' : 'bg-white/10 text-white'}`}>
+                          {selectedCreator ? '✓' : '1'}
+                        </span>
+                        Find Your Channel
+                      </legend>
+                      {selectedCreator && (
+                        <span className="text-xs font-semibold text-emerald-400 bg-emerald-500/10 px-2.5 py-0.5 rounded-full border border-emerald-500/20">
+                          Channel Linked
+                        </span>
+                      )}
+                    </div>
+                    
+                    {selectedCreator ? (
+                        <div className="bg-emerald-500/10 border border-emerald-500/30 rounded-2xl p-4 sm:p-5 text-center relative overflow-hidden">
+                            <div className="flex items-center gap-3 justify-center">
+                                <img src={selectedCreator.avatarUrl} className="w-12 h-12 rounded-full ring-2 ring-emerald-500/50 object-cover bg-slate-800" alt="" referrerPolicy="no-referrer" />
+                                <div className="text-left">
+                                  <span className="font-bold text-white text-lg block leading-tight">{selectedCreator.name}</span>
+                                  <span className="text-xs text-emerald-400 font-medium">{selectedCreator.handle}</span>
+                                </div>
+                            </div>
+                            <button 
+                              type="button" 
+                              onClick={() => setSelectedCreator(null)} 
+                              className="text-xs text-slate-400 hover:text-white hover:underline mt-3 inline-block transition-colors"
+                            >
+                              ← Select a different channel
+                            </button>
+                        </div>
+                    ) : (
+                        <>
+                        <p className="text-xs text-slate-400">Search by your channel name or @handle to link your page.</p>
+                        <form onSubmit={handleChannelSearch} className="flex gap-2">
+                            <Input 
+                              value={searchQuery} 
+                              onChange={e => setSearchQuery(e.target.value)} 
+                              placeholder="e.g. MKBHD or @mkbhd" 
+                              className="!rounded-xl !py-3 !px-4 !bg-slate-900/90 !border-white/10 !text-white placeholder:!text-slate-500 focus:!border-emerald-400 focus:!ring-emerald-400 text-sm sm:text-base" 
+                            />
+                            <Button 
+                              type="submit" 
+                              variant="secondary" 
+                              className="!px-5 !py-3 !rounded-xl !bg-emerald-500 hover:!bg-emerald-400 !text-black !font-bold flex-shrink-0 active:scale-95 transition-all shadow-md shadow-emerald-500/20" 
+                              isLoading={isSearching}
+                            >
+                              Search
+                            </Button>
+                        </form>
+                        </>
+                    )}
+                </fieldset>
+              )}
+
+              {isCreator && isSearching ? (
+                  <div className="py-6 flex justify-center"><Spinner /></div>
+              ) : isCreator && searchResults.length > 0 && !selectedCreator && (
+                  <div className="space-y-1.5 max-h-64 overflow-y-auto p-2 bg-[#101626] border border-white/10 rounded-2xl no-scrollbar">
+                      <p className="text-xs font-semibold text-slate-400 px-3 py-1 uppercase tracking-wider">Select your channel:</p>
+                      {searchResults.map(creator => (
                           <button 
                             type="button" 
-                            onClick={() => setSelectedCreator(null)} 
-                            className="text-xs text-slate-400 hover:text-white hover:underline mt-3 inline-block transition-colors"
+                            key={creator.id} 
+                            onClick={() => handleSelectCreator(creator)} 
+                            className="w-full flex items-center gap-3 p-3 rounded-xl hover:bg-white/5 text-left transition-all group border border-transparent hover:border-white/10"
                           >
-                            ← Select a different channel
+                             <img src={creator.avatarUrl} className="w-11 h-11 rounded-full object-cover flex-shrink-0 ring-1 ring-white/10 group-hover:ring-emerald-400/50 transition-all" alt="" referrerPolicy="no-referrer" />
+                             <div className="truncate flex-grow">
+                              <p className="font-bold text-white text-sm truncate group-hover:text-emerald-400 transition-colors">{creator.name}</p>
+                              <p className="text-xs text-slate-400">{creator.handle}</p>
+                             </div>
+                             <span className="text-xs font-bold text-emerald-400 opacity-0 group-hover:opacity-100 transition-opacity bg-emerald-500/10 px-2.5 py-1 rounded-lg">
+                               Select →
+                             </span>
                           </button>
-                      </div>
-                  ) : (
-                      <>
-                      <p className="text-xs text-slate-400">Search by your channel name or @handle to link your page.</p>
-                      <form onSubmit={handleChannelSearch} className="flex gap-2">
-                          <Input 
-                            value={searchQuery} 
-                            onChange={e => setSearchQuery(e.target.value)} 
-                            placeholder="e.g. MKBHD or @mkbhd" 
-                            className="!rounded-xl !py-3 !px-4 !bg-slate-900/90 !border-white/10 !text-white placeholder:!text-slate-500 focus:!border-emerald-400 focus:!ring-emerald-400 text-sm sm:text-base" 
-                          />
-                          <Button 
-                            type="submit" 
-                            variant="secondary" 
-                            className="!px-5 !py-3 !rounded-xl !bg-emerald-500 hover:!bg-emerald-400 !text-black !font-bold flex-shrink-0 active:scale-95 transition-all shadow-md shadow-emerald-500/20" 
-                            isLoading={isSearching}
-                          >
-                            Search
-                          </Button>
-                      </form>
-                      </>
-                  )}
+                      ))}
+                  </div>
+              )}
+
+              {/* Step 2: Account Info */}
+              <fieldset className="space-y-3 pt-2">
+                  <div className="flex items-center justify-between border-b border-white/10 pb-2.5">
+                    <legend className="text-xs sm:text-sm font-bold uppercase tracking-wider text-slate-300 flex items-center gap-2">
+                      <span className="w-5 h-5 rounded-full bg-white/10 text-white flex items-center justify-center text-xs font-black">
+                        {isCreator ? '2' : '1'}
+                      </span>
+                      {isCreator ? 'Create Your Account' : 'Sign Up'}
+                    </legend>
+                  </div>
+
+                   <div className="space-y-4">
+                      {isCreator && !selectedCreator && (
+                        <p className="text-xs text-slate-400 italic">
+                          👆 First find and select your YouTube channel above to enable Google sign-up.
+                        </p>
+                      )}
+                      {error && <p className="text-sm text-red-400 bg-red-500/10 border border-red-500/20 p-3 rounded-xl text-center">{error}</p>}
+                      <Button 
+                        onClick={handleGoogleSignUp} 
+                        variant="secondary" 
+                        className={`w-full !py-4 !text-base !font-bold rounded-xl shadow-lg transition-all ${
+                          isCreator && !selectedCreator 
+                            ? '!bg-white/20 !text-slate-400 cursor-not-allowed opacity-60' 
+                            : '!bg-white hover:!bg-slate-100 !text-black hover:scale-[1.01] active:scale-95'
+                        }`} 
+                        isLoading={isGoogleLoading} 
+                        disabled={isCreator && !selectedCreator}
+                      >
+                          <GoogleIcon className="w-5 h-5 mr-3" />
+                          {isAuthenticated ? 'Link Channel with Google' : 'Sign up with Google'}
+                      </Button>
+                   </div>
               </fieldset>
-            )}
 
-            {isCreator && isSearching ? (
-                <div className="py-6 flex justify-center"><Spinner /></div>
-            ) : isCreator && searchResults.length > 0 && !selectedCreator && (
-                <div className="space-y-1.5 max-h-64 overflow-y-auto p-2 bg-[#101626] border border-white/10 rounded-2xl no-scrollbar">
-                    <p className="text-xs font-semibold text-slate-400 px-3 py-1 uppercase tracking-wider">Select your channel:</p>
-                    {searchResults.map(creator => (
-                        <button 
-                          type="button" 
-                          key={creator.id} 
-                          onClick={() => handleSelectCreator(creator)} 
-                          className="w-full flex items-center gap-3 p-3 rounded-xl hover:bg-white/5 text-left transition-all group border border-transparent hover:border-white/10"
-                        >
-                           <img src={creator.avatarUrl} className="w-11 h-11 rounded-full object-cover flex-shrink-0 ring-1 ring-white/10 group-hover:ring-emerald-400/50 transition-all" alt="" referrerPolicy="no-referrer" />
-                           <div className="truncate flex-grow">
-                            <p className="font-bold text-white text-sm truncate group-hover:text-emerald-400 transition-colors">{creator.name}</p>
-                            <p className="text-xs text-slate-400">{creator.handle}</p>
-                           </div>
-                           <span className="text-xs font-bold text-emerald-400 opacity-0 group-hover:opacity-100 transition-opacity bg-emerald-500/10 px-2.5 py-1 rounded-lg">
-                             Select →
-                           </span>
-                        </button>
-                    ))}
-                </div>
-            )}
-
-            {/* Step 2: Account Info */}
-            <fieldset className="space-y-3 pt-2">
-                <div className="flex items-center justify-between border-b border-white/10 pb-2.5">
-                  <legend className="text-xs sm:text-sm font-bold uppercase tracking-wider text-slate-300 flex items-center gap-2">
-                    <span className="w-5 h-5 rounded-full bg-white/10 text-white flex items-center justify-center text-xs font-black">
-                      {isCreator ? '2' : '1'}
-                    </span>
-                    {isCreator ? 'Create Your Account' : 'Sign Up'}
-                  </legend>
-                </div>
-
-                 <div className="space-y-4">
-                    {isCreator && !selectedCreator && (
-                      <p className="text-xs text-slate-400 italic">
-                        👆 First find and select your YouTube channel above to enable Google sign-up.
-                      </p>
-                    )}
-                    {error && <p className="text-sm text-red-400 bg-red-500/10 border border-red-500/20 p-3 rounded-xl text-center">{error}</p>}
-                    <Button 
-                      onClick={handleGoogleSignUp} 
-                      variant="secondary" 
-                      className={`w-full !py-4 !text-base !font-bold rounded-xl shadow-lg transition-all ${
-                        isCreator && !selectedCreator 
-                          ? '!bg-white/20 !text-slate-400 cursor-not-allowed opacity-60' 
-                          : '!bg-white hover:!bg-slate-100 !text-black hover:scale-[1.01] active:scale-95'
-                      }`} 
-                      isLoading={isGoogleLoading} 
-                      disabled={isCreator && !selectedCreator}
-                    >
-                        <GoogleIcon className="w-5 h-5 mr-3" />
-                        Sign up with Google
-                    </Button>
-                 </div>
-            </fieldset>
-
-          </div>
+            </div>
+          )}
         </div>
         <p className="text-center text-slate-400 mt-6 text-sm">
           Already have an account?{' '}
