@@ -219,7 +219,14 @@ export const CreatorDataProvider: React.FC<CreatorDataProviderProps> = ({ childr
         // Fan mode: Sync via backend endpoint then listen to users/{uid}/payouts
         const syncAndListenFanPayouts = async () => {
             try {
-                const res = await fetch(`/api/users/${user.uid}/payouts`);
+                const idToken = await auth.currentUser?.getIdToken();
+                if (!idToken) return;
+
+                const res = await fetch(`/api/users/${user.uid}/payouts`, {
+                    headers: {
+                        Authorization: `Bearer ${idToken}`,
+                    },
+                });
                 if (res.ok) {
                     const data = await res.json();
                     if (data.payouts && Array.isArray(data.payouts)) {
@@ -290,16 +297,17 @@ export const CreatorDataProvider: React.FC<CreatorDataProviderProps> = ({ childr
     if (!paymentIntentId) return;
 
     try {
+        const idToken = await auth.currentUser?.getIdToken();
+        if (!idToken) return;
+
         await fetch('/api/confirm-payment', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${idToken}`,
+            },
             body: JSON.stringify({
                 paymentIntentId,
-                creatorId,
-                amount,
-                fanName,
-                message,
-                fanId: user?.uid
             })
         });
     } catch (error) {
@@ -313,14 +321,16 @@ export const CreatorDataProvider: React.FC<CreatorDataProviderProps> = ({ childr
 
   const onboardStripe = async (): Promise<string> => {
     if (!user?.claimedCreator) throw new Error("No creator profile found");
+    const idToken = await auth.currentUser?.getIdToken();
+    if (!idToken) throw new Error("Authentication required. Please sign in again.");
     
     const response = await fetch('/api/auth/stripe/onboard', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        creatorId: user.claimedCreator.id,
-        email: user.email
-      })
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify({})
     });
 
     const contentType = response.headers.get('content-type') || '';
@@ -338,12 +348,16 @@ export const CreatorDataProvider: React.FC<CreatorDataProviderProps> = ({ childr
 
   const withdrawFunds = async (amount: number) => {
     if (!user?.claimedCreator) throw new Error("No creator profile found");
+    const idToken = await auth.currentUser?.getIdToken();
+    if (!idToken) throw new Error("Authentication required. Please sign in again.");
 
     const response = await fetch('/api/withdraw', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
       body: JSON.stringify({
-        creatorId: user.claimedCreator.id,
         amount
       })
     });

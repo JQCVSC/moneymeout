@@ -159,7 +159,7 @@ service cloud.firestore {
       // PAYOUT RECEIPTS SUBCOLLECTION
       match /payouts/{payoutId} {
         allow read: if isAuthenticated() && request.auth.uid == userId;
-        allow create: if isValidPayout(request.resource.data);
+        allow create: if (isOwner(userId) || isAdmin()) && isValidPayout(request.resource.data);
         allow update, delete: if false;
       }
     }

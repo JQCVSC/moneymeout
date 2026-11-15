@@ -3,6 +3,7 @@ import { CreatorProfile } from '../types';
 import Button from '../components/ui/Button';
 import Logo from '../components/ui/Logo';
 import { Page } from '../App';
+import { auth } from '../firebase';
 import { loadStripe } from '@stripe/stripe-js';
 import {
   Elements,
@@ -129,17 +130,22 @@ const PaymentPage: React.FC<PaymentPageProps> = ({ creator, amount: initialAmoun
             setClientSecret(null); // Reset client secret while fetching new one
             setError(null);
             try {
+                const idToken = await auth.currentUser?.getIdToken();
+                if (!idToken) {
+                    throw new Error("Please sign in to make a payment.");
+                }
+
                 const response = await fetch('/api/create-payment-intent', {
                     method: 'POST',
                     headers: {
                         'Content-Type': 'application/json',
+                        Authorization: `Bearer ${idToken}`,
                     },
                     body: JSON.stringify({
                         creator,
                         amount: localAmount,
                         message: localMessage,
                         fanName: user?.name || user?.displayName || user?.email || 'Anonymous',
-                        fanId: user?.uid
                     }),
                 });
 
