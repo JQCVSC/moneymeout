@@ -36,10 +36,11 @@ RUN npm install --omit=dev && npm cache clean --force
 
 # Copy build outputs and configuration
 COPY --from=builder /app/dist ./dist
+COPY --from=builder /app/server-dist ./server-dist
 COPY --from=builder /app/firebase-applet-config.json* ./
 
 # Expose default Cloud Run port
 EXPOSE 8080
 
 # Run compiled CommonJS Express server
-CMD ["node", "dist/server.cjs"]
+CMD ["node", "server-dist/server.cjs"]

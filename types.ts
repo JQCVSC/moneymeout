@@ -5,10 +5,15 @@ export interface CreatorProfile {
   subscribers: number;
   description: string;
   avatarUrl: string;
-  bannerUrl:string;
-  balance?: number; // Total funds raised
+  bannerUrl: string;
+  balance?: number; // Available balance
+  totalEarnings?: number; // Lifetime net earnings
+  verified?: boolean;
+  claimed?: boolean;
   stripeConnectAccountId?: string;
   stripeOnboardingComplete?: boolean;
+  goalTitle?: string;
+  goalAmount?: number;
 }
 
 export interface CreatorPost {
@@ -30,7 +35,12 @@ export interface User {
 // Represents a single donation transaction
 export interface Donation {
     id: string;
-    amount: number;
+    amount: number; // Net credited amount for creator (or paid amount for fan)
+    tipAmount?: number;
+    grossAmount?: number;
+    platformFee?: number;
+    stripeFee?: number;
+    coverFees?: boolean;
     fanName: string;
     fanUid?: string;
     creatorId?: string;
@@ -43,7 +53,7 @@ export interface Donation {
 
 export interface Notification {
     id: string;
-    type: 'donation';
+    type: 'donation' | 'withdrawal' | 'refund' | 'dispute' | 'dispute_won' | 'dispute_lost';
     title: string;
     content: string;
     message?: string;

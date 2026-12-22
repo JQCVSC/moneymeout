@@ -63,12 +63,16 @@ interface CreatorDataContextType {
   totalEarnings: number;
   stripeConnectAccountId: string | null;
   stripeOnboardingComplete: boolean;
+  verified: boolean;
+  goalTitle: string;
+  goalAmount: number;
   donations: Donation[];
   notifications: Notification[];
   markNotificationAsRead: (notificationId: string) => Promise<void>;
-  addDonation: (amount: number, fanName: string, creatorId: string, message?: string, paymentIntentId?: string) => Promise<void>;
+  addDonation: (amount: number, fanName: string, creatorId: string, message?: string, paymentIntentId?: string, clientSecret?: string) => Promise<void>;
   updateProfile: (updates: Partial<CreatorProfile>) => Promise<void>;
   onboardStripe: () => Promise<string>;
+  refreshStripeStatus: () => Promise<{ linked: boolean; onboardingComplete: boolean; payoutsEnabled: boolean }>;
   withdrawFunds: (amount: number) => Promise<void>;
 }
 
@@ -86,6 +90,9 @@ export const CreatorDataProvider: React.FC<CreatorDataProviderProps> = ({ childr
   const [totalEarnings, setTotalEarnings] = useState(0);
   const [stripeConnectAccountId, setStripeConnectAccountId] = useState<string | null>(null);
   const [stripeOnboardingComplete, setStripeOnboardingComplete] = useState(false);
+  const [verified, setVerified] = useState(false);
+  const [goalTitle, setGoalTitle] = useState('');
+  const [goalAmount, setGoalAmount] = useState(0);
   const [donations, setDonations] = useState<Donation[]>([]);
   const [notifications, setNotifications] = useState<Notification[]>([]);
   const isInitialLoad = useRef(true);
@@ -96,6 +103,9 @@ export const CreatorDataProvider: React.FC<CreatorDataProviderProps> = ({ childr
         setTotalEarnings(0);
         setStripeConnectAccountId(null);
         setStripeOnboardingComplete(false);
+        setVerified(false);
+        setGoalTitle('');
+        setGoalAmount(0);
         setDonations([]);
         setNotifications([]);
         isInitialLoad.current = true;
@@ -110,14 +120,17 @@ export const CreatorDataProvider: React.FC<CreatorDataProviderProps> = ({ childr
         const creatorId = user.claimedCreator.id;
         const creatorRef = doc(db, 'creators', creatorId);
 
-        // Listener for balance and stripe changes
+        // Listener for balance, stripe, verification, and goal changes
         unsubscribeCreator = onSnapshot(creatorRef, (docSnap) => {
             if (docSnap.exists()) {
                 const data = docSnap.data();
                 setBalance(data.balance || 0);
                 setTotalEarnings(data.totalEarnings || 0);
                 setStripeConnectAccountId(data.stripeConnectAccountId || null);
-                setStripeOnboardingComplete(data.stripeOnboardingComplete || false);
+                setStripeOnboardingComplete(Boolean(data.stripeOnboardingComplete));
+                setVerified(Boolean(data.verified));
+                setGoalTitle(data.goalTitle || '');
+                setGoalAmount(Number(data.goalAmount || 0));
             }
         });
         
@@ -132,6 +145,11 @@ export const CreatorDataProvider: React.FC<CreatorDataProviderProps> = ({ childr
                 fetchedDonations.push({
                     id: doc.id,
                     amount: data.amount,
+                    tipAmount: data.tipAmount,
+                    grossAmount: data.grossAmount,
+                    platformFee: data.platformFee,
+                    stripeFee: data.stripeFee,
+                    coverFees: data.coverFees,
                     fanName: data.fanName,
                     message: data.message,
                     timestamp: data.timestamp?.toDate() || new Date()
@@ -291,23 +309,28 @@ export const CreatorDataProvider: React.FC<CreatorDataProviderProps> = ({ childr
     }
   };
 
-  const addDonation = async (amount: number, fanName: string, creatorId: string, message?: string, paymentIntentId?: string) => {
-    // This is now handled by the Stripe webhook on the server,
-    // but we also call a confirmation endpoint to ensure immediate update in dev environments
+  const addDonation = async (amount: number, fanName: string, creatorId: string, message?: string, paymentIntentId?: string, clientSecret?: string) => {
+    // Balance crediting is exclusively handled by the verified Stripe webhook.
+    // This optional check verifies Stripe status for signed-in or guest supporters.
     if (!paymentIntentId) return;
 
     try {
+        const headers: Record<string, string> = {
+            'Content-Type': 'application/json',
+        };
         const idToken = await auth.currentUser?.getIdToken();
-        if (!idToken) return;
+        if (idToken) {
+            headers.Authorization = `Bearer ${idToken}`;
+        } else if (!clientSecret) {
+            return;
+        }
 
         await fetch('/api/confirm-payment', {
             method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                Authorization: `Bearer ${idToken}`,
-            },
+            headers,
             body: JSON.stringify({
                 paymentIntentId,
+                ...(clientSecret ? { clientSecret } : {}),
             })
         });
     } catch (error) {
@@ -346,6 +369,25 @@ export const CreatorDataProvider: React.FC<CreatorDataProviderProps> = ({ childr
     return data.url;
   };
 
+  const refreshStripeStatus = async (): Promise<{ linked: boolean; onboardingComplete: boolean; payoutsEnabled: boolean }> => {
+    const idToken = await auth.currentUser?.getIdToken();
+    if (!idToken) return { linked: false, onboardingComplete: false, payoutsEnabled: false };
+
+    const response = await fetch('/api/auth/stripe/status', {
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+      },
+    });
+    if (!response.ok) {
+      return { linked: Boolean(stripeConnectAccountId), onboardingComplete: stripeOnboardingComplete, payoutsEnabled: false };
+    }
+    const data = await response.json();
+    if (data.onboardingComplete) {
+      setStripeOnboardingComplete(true);
+    }
+    return data;
+  };
+
   const withdrawFunds = async (amount: number) => {
     if (!user?.claimedCreator) throw new Error("No creator profile found");
     const idToken = await auth.currentUser?.getIdToken();
@@ -378,12 +420,16 @@ export const CreatorDataProvider: React.FC<CreatorDataProviderProps> = ({ childr
     totalEarnings,
     stripeConnectAccountId,
     stripeOnboardingComplete,
+    verified,
+    goalTitle,
+    goalAmount,
     donations,
     notifications,
     markNotificationAsRead,
     addDonation,
     updateProfile,
     onboardStripe,
+    refreshStripeStatus,
     withdrawFunds,
   };
 

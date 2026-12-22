@@ -11,10 +11,17 @@ import {
     sendPasswordResetEmail,
     type User as FirebaseUser
 } from "firebase/auth";
-import { doc, getDoc, setDoc, updateDoc, getDocFromServer } from "firebase/firestore";
+import { doc, getDoc, setDoc, getDocFromServer } from "firebase/firestore";
 import { auth, db } from '../firebase';
 
 const googleProvider = new GoogleAuthProvider();
+
+function createYouTubeGoogleProvider() {
+  const provider = new GoogleAuthProvider();
+  provider.addScope('https://www.googleapis.com/auth/youtube.readonly');
+  provider.setCustomParameters({ prompt: 'select_account' });
+  return provider;
+}
 
 async function testConnection() {
   try {
@@ -64,9 +71,19 @@ interface AuthContextType {
   isLoading: boolean;
   user: User | null;
   login: (email: string, pass: string) => Promise<{success: boolean, error?: string, code?: string}>;
-  logout: () => void;
-  signup: (name: string, email: string, pass: string, claimedCreator?: CreatorProfile) => Promise<{success: boolean, error?: string}>;
-  signInWithGoogle: (claimedCreator?: CreatorProfile) => Promise<{success: boolean, error?: string}>;
+  logout: () => Promise<void>;
+  signup: (name: string, email: string, pass: string) => Promise<{success: boolean, error?: string}>;
+  signInWithGoogle: () => Promise<{success: boolean, error?: string}>;
+  connectYouTubeWithGoogle: () => Promise<{
+    success: boolean;
+    channels?: CreatorProfile[];
+    googleAccessToken?: string;
+    error?: string;
+  }>;
+  claimVerifiedChannel: (
+    channelId: string,
+    googleAccessToken: string
+  ) => Promise<{ success: boolean; creator?: CreatorProfile; error?: string }>;
   sendPasswordReset: (email: string) => Promise<{success: boolean, error?: string}>;
   updateClaimedCreator: (updates: Partial<CreatorProfile>) => Promise<void>;
 }
@@ -76,40 +93,6 @@ export const AuthContext = createContext<AuthContextType | undefined>(undefined)
 interface AuthProviderProps {
   children: ReactNode;
 }
-
-const sanitizeCreatorProfile = (profile: CreatorProfile): CreatorProfile => {
-    let avatarUrl = (profile.avatarUrl || '').trim();
-    if (avatarUrl.startsWith('//')) {
-        avatarUrl = 'https:' + avatarUrl;
-    }
-    if (!avatarUrl.startsWith('http://') && !avatarUrl.startsWith('https://')) {
-        avatarUrl = '';
-    }
-
-    let bannerUrl = (profile.bannerUrl || '').trim();
-    if (bannerUrl.startsWith('//')) {
-        bannerUrl = 'https:' + bannerUrl;
-    }
-    if (!bannerUrl.startsWith('http://') && !bannerUrl.startsWith('https://')) {
-        bannerUrl = '';
-    }
-
-    const rawHandle = (profile.handle || '').trim();
-    const handleWithAt = rawHandle.startsWith('@') ? rawHandle : (rawHandle ? `@${rawHandle}` : '@creator');
-
-    const cleanProfile: CreatorProfile = {
-        id: (profile.id || '').trim().slice(0, 128),
-        name: (profile.name || 'Creator').trim().slice(0, 100),
-        handle: handleWithAt.slice(0, 50),
-        subscribers: typeof profile.subscribers === 'number' && !isNaN(profile.subscribers) ? Math.max(0, profile.subscribers) : 0,
-        description: (profile.description || '').slice(0, 5000),
-        avatarUrl,
-        bannerUrl,
-        balance: 0, // Always initialize balance to 0 for new claims
-    };
-    return cleanProfile;
-};
-
 
 export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
   const [user, setUser] = useState<User | null>(null);
@@ -204,7 +187,7 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
     }
   };
   
-  const signup = async (name: string, email: string, pass: string, claimedCreator?: CreatorProfile): Promise<{success: boolean, error?: string}> => {
+  const signup = async (name: string, email: string, pass: string): Promise<{success: boolean, error?: string}> => {
     isAuthActionInProgressRef.current = true;
     setIsLoading(true);
     try {
@@ -221,45 +204,11 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
                 name: sanitizedName,
             };
 
-            if (claimedCreator) {
-                // Check if creator is already claimed
-                const creatorRef = doc(db, 'creators', claimedCreator.id);
-                const creatorSnap = await getDoc(creatorRef);
-                if (creatorSnap.exists() && creatorSnap.data()?.ownerUid && creatorSnap.data()?.ownerUid !== firebaseUser.uid) {
-                    throw new Error("This creator channel is already claimed by another user.");
-                }
-
-                newUser.claimedCreator = sanitizeCreatorProfile(claimedCreator);
-            }
-            
-            // 1. Create the user document FIRST so Firestore rules know this user owns the creator profile
             const path = `users/${firebaseUser.uid}`;
             try {
                 await setDoc(doc(db, 'users', firebaseUser.uid), newUser);
             } catch (error) {
                 handleFirestoreError(error, OperationType.WRITE, path);
-            }
-
-            // 2. Initialize creator document SECOND (after user profile is created)
-            if (claimedCreator && newUser.claimedCreator) {
-                try {
-                    const creatorRef = doc(db, 'creators', claimedCreator.id);
-                    const creatorPayload: Record<string, any> = {
-                        ownerUid: firebaseUser.uid,
-                        name: newUser.claimedCreator.name,
-                        handle: newUser.claimedCreator.handle,
-                    };
-                    if (newUser.claimedCreator.avatarUrl) {
-                        creatorPayload.avatarUrl = newUser.claimedCreator.avatarUrl;
-                    }
-                    if (newUser.claimedCreator.bannerUrl) {
-                        creatorPayload.bannerUrl = newUser.claimedCreator.bannerUrl;
-                    }
-
-                    await setDoc(creatorRef, creatorPayload, { merge: true });
-                } catch (creatorErr) {
-                    console.warn("Non-fatal creator document sync error during signup:", creatorErr);
-                }
             }
 
             setUser(newUser);
@@ -274,7 +223,7 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
     }
   };
 
-  const signInWithGoogle = async (claimedCreator?: CreatorProfile): Promise<{success: boolean, error?: string}> => {
+  const signInWithGoogle = async (): Promise<{success: boolean, error?: string}> => {
     isAuthActionInProgressRef.current = true;
     setIsLoading(true);
     try {
@@ -292,97 +241,22 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
         
         let finalUser: User;
         const userEmail = (firebaseUser.email || '').trim();
-        const rawName = firebaseUser.displayName || (userEmail ? userEmail.split('@')[0] : 'Creator');
+        const rawName = firebaseUser.displayName || (userEmail ? userEmail.split('@')[0] : 'User');
         const userName = rawName.trim().slice(0, 100);
 
         if (!docSnap?.exists()) {
-            // First time signing in with Google. If they are claiming a channel, sanitize it.
             finalUser = {
                 uid: firebaseUser.uid,
                 name: userName,
                 email: userEmail,
             };
-            if (claimedCreator) {
-                // Check if creator is already claimed
-                const creatorRef = doc(db, 'creators', claimedCreator.id);
-                const creatorSnap = await getDoc(creatorRef);
-                if (creatorSnap.exists() && creatorSnap.data()?.ownerUid && creatorSnap.data()?.ownerUid !== firebaseUser.uid) {
-                    throw new Error("This creator channel is already claimed by another user.");
-                }
-
-                finalUser.claimedCreator = sanitizeCreatorProfile(claimedCreator);
-            }
-
-            // 1. Create user document FIRST
             try {
                 await setDoc(userRef, finalUser);
             } catch (error) {
                 handleFirestoreError(error, OperationType.WRITE, path);
             }
-
-            // 2. Initialize creator document SECOND
-            if (claimedCreator && finalUser.claimedCreator) {
-                try {
-                    const creatorRef = doc(db, 'creators', claimedCreator.id);
-                    const creatorPayload: Record<string, any> = {
-                        ownerUid: firebaseUser.uid,
-                        name: finalUser.claimedCreator.name,
-                        handle: finalUser.claimedCreator.handle,
-                    };
-                    if (finalUser.claimedCreator.avatarUrl) {
-                        creatorPayload.avatarUrl = finalUser.claimedCreator.avatarUrl;
-                    }
-                    if (finalUser.claimedCreator.bannerUrl) {
-                        creatorPayload.bannerUrl = finalUser.claimedCreator.bannerUrl;
-                    }
-
-                    await setDoc(creatorRef, creatorPayload, { merge: true });
-                } catch (creatorErr) {
-                    console.warn("Non-fatal creator document sync error during Google sign-in:", creatorErr);
-                }
-            }
         } else {
-            const existingUser = docSnap.data() as User;
-            finalUser = { ...existingUser };
-
-            // Existing Google user, now claiming or updating channel.
-            if (claimedCreator) {
-                const creatorId = claimedCreator.id;
-                const creatorRef = doc(db, 'creators', creatorId);
-                const creatorSnap = await getDoc(creatorRef);
-                if (creatorSnap.exists() && creatorSnap.data()?.ownerUid && creatorSnap.data()?.ownerUid !== firebaseUser.uid) {
-                    throw new Error("This creator channel is already claimed by another user.");
-                }
-
-                const sanitizedCreator = sanitizeCreatorProfile(claimedCreator);
-                const updateData = { claimedCreator: sanitizedCreator };
-                try {
-                    await updateDoc(userRef, updateData);
-                } catch (error) {
-                    handleFirestoreError(error, OperationType.WRITE, path);
-                }
-
-                // Initialize creator document
-                try {
-                    const creatorPayload: Record<string, any> = {
-                        ownerUid: firebaseUser.uid,
-                        name: sanitizedCreator.name,
-                        handle: sanitizedCreator.handle,
-                    };
-                    if (sanitizedCreator.avatarUrl) {
-                        creatorPayload.avatarUrl = sanitizedCreator.avatarUrl;
-                    }
-                    if (sanitizedCreator.bannerUrl) {
-                        creatorPayload.bannerUrl = sanitizedCreator.bannerUrl;
-                    }
-
-                    await setDoc(creatorRef, creatorPayload, { merge: true });
-                } catch (creatorErr) {
-                    console.warn("Non-fatal creator document sync error during existing Google user claim:", creatorErr);
-                }
-
-                finalUser = { ...existingUser, ...updateData };
-            }
+            finalUser = docSnap.data() as User;
         }
         setUser(finalUser);
         setIsLoading(false);
@@ -393,6 +267,122 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
         return { success: false, error: error.message || "Google sign-in failed. Please try again." };
     } finally {
         isAuthActionInProgressRef.current = false;
+    }
+  };
+
+  const connectYouTubeWithGoogle = async (): Promise<{
+    success: boolean;
+    channels?: CreatorProfile[];
+    googleAccessToken?: string;
+    error?: string;
+  }> => {
+    isAuthActionInProgressRef.current = true;
+    setIsLoading(true);
+    try {
+        const ytProvider = createYouTubeGoogleProvider();
+        const result = await signInWithPopup(auth, ytProvider);
+        const firebaseUser = result.user;
+        const credential = GoogleAuthProvider.credentialFromResult(result);
+        const googleAccessToken = credential?.accessToken;
+
+        if (!googleAccessToken) {
+            setIsLoading(false);
+            return {
+                success: false,
+                error: "Google did not return a YouTube access token. Please allow YouTube access and try again.",
+            };
+        }
+
+        const userDoc = await fetchUserDocument(firebaseUser);
+        if (userDoc) {
+            setUser(userDoc);
+        }
+
+        const idToken = await firebaseUser.getIdToken();
+        const response = await fetch('/api/youtube/my-channels', {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${idToken}`,
+            },
+            body: JSON.stringify({ googleAccessToken }),
+        });
+
+        const contentType = response.headers.get('content-type') || '';
+        if (!contentType.includes('application/json')) {
+            throw new Error("Could not reach verification server. Please try again.");
+        }
+        const data = await response.json();
+        if (!response.ok) {
+            throw new Error(data.error || "Failed to verify owned YouTube channels.");
+        }
+
+        setIsLoading(false);
+        return {
+            success: true,
+            channels: Array.isArray(data.channels) ? data.channels : [],
+            googleAccessToken,
+        };
+    } catch (error: any) {
+        setIsLoading(false);
+        console.error("connectYouTubeWithGoogle error:", error);
+        return {
+            success: false,
+            error: error?.message || "YouTube channel verification failed. Please try again.",
+        };
+    } finally {
+        isAuthActionInProgressRef.current = false;
+    }
+  };
+
+  const claimVerifiedChannel = async (
+    channelId: string,
+    googleAccessToken: string
+  ): Promise<{ success: boolean; creator?: CreatorProfile; error?: string }> => {
+    try {
+        const firebaseUser = auth.currentUser;
+        if (!firebaseUser) {
+            return { success: false, error: "Please sign in with Google first." };
+        }
+        const idToken = await firebaseUser.getIdToken();
+        const response = await fetch('/api/creators/claim', {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${idToken}`,
+            },
+            body: JSON.stringify({ channelId, googleAccessToken }),
+        });
+
+        const contentType = response.headers.get('content-type') || '';
+        if (!contentType.includes('application/json')) {
+            throw new Error("Could not reach channel claim service. Please try again.");
+        }
+        const data = await response.json();
+        if (!response.ok) {
+            throw new Error(data.error || "Failed to claim verified YouTube channel.");
+        }
+
+        const claimedCreator: CreatorProfile = data.creator;
+        setUser((currentUser) => {
+            if (!currentUser) {
+                return {
+                    uid: firebaseUser.uid,
+                    name: firebaseUser.displayName || claimedCreator.name,
+                    email: firebaseUser.email || '',
+                    claimedCreator,
+                };
+            }
+            return {
+                ...currentUser,
+                claimedCreator,
+            };
+        });
+
+        return { success: true, creator: claimedCreator };
+    } catch (error: any) {
+        console.error("claimVerifiedChannel error:", error);
+        return { success: false, error: error?.message || "Failed to claim YouTube channel." };
     }
   };
   
@@ -412,24 +402,33 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
   
   const updateClaimedCreator = useCallback(async (updates: Partial<CreatorProfile>) => {
       if (!user || !user.claimedCreator) return;
-      
-      const userRef = doc(db, 'users', user.uid);
-      const path = `users/${user.uid}`;
-      
-      // Use dot notation for updating nested fields. This is safer and more efficient.
-      const updatePayload: { [key: string]: any } = {};
-      for (const key in updates) {
-          if (Object.prototype.hasOwnProperty.call(updates, key)) {
-              updatePayload[`claimedCreator.${key}`] = (updates as any)[key];
-          }
+
+      const idToken = await auth.currentUser?.getIdToken();
+      if (!idToken) throw new Error("Authentication required. Please sign in again.");
+
+      const payload: Record<string, any> = {};
+      if (updates.description !== undefined) payload.description = updates.description;
+      if (updates.goalTitle !== undefined) payload.goalTitle = updates.goalTitle;
+      if (updates.goalAmount !== undefined) payload.goalAmount = updates.goalAmount;
+
+      if (Object.keys(payload).length === 0) return;
+
+      const response = await fetch('/api/creators/me', {
+          method: 'PATCH',
+          headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify(payload),
+      });
+
+      const contentType = response.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+          throw new Error("Server error while updating creator profile.");
       }
-
-      if (Object.keys(updatePayload).length === 0) return;
-
-      try {
-          await updateDoc(userRef, updatePayload);
-      } catch (error) {
-          handleFirestoreError(error, OperationType.WRITE, path);
+      const data = await response.json();
+      if (!response.ok) {
+          throw new Error(data.error || "Failed to update creator profile.");
       }
 
       // Update local state safely
@@ -453,6 +452,8 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
     logout,
     signup,
     signInWithGoogle,
+    connectYouTubeWithGoogle,
+    claimVerifiedChannel,
     sendPasswordReset,
     updateClaimedCreator
   };

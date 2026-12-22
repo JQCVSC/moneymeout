@@ -4,7 +4,8 @@ import { YOUTUBE_API_KEY } from '../env.js';
 // --- YOUTUBE API CONFIGURATION ---
 const API_KEY: string = YOUTUBE_API_KEY;
 const YOUTUBE_API_BASE_URL = 'https://www.googleapis.com/youtube/v3';
-const VITE_API_URL = import.meta.env?.VITE_API_URL || 'https://us-central1-cash-me-out-2.cloudfunctions.net/youtubeApiProxy';
+// Prefer same-origin hardened backend proxy (/api/youtube/*) instead of external Cloud Function
+const VITE_API_URL = import.meta.env?.VITE_API_URL || '';
 
 // --- API CONFIGURATION CHECK ---
 const checkApiConfig = (): { isConfigured: boolean; errorResult: CreatorsResult | null } => {
@@ -108,7 +109,58 @@ const FEATURED_CREATOR_IDS = [
     'UCRijo3ddMTht_IHyNSNXpNQ', // Coffeezilla
 ];
 
+export interface PublicCreatorStatus {
+    claimed: boolean;
+    verified: boolean;
+    payoutsEnabled: boolean;
+    creator: CreatorProfile | null;
+}
+
+export const getPublicCreatorStatus = async (creatorId: string): Promise<PublicCreatorStatus> => {
+    try {
+        const res = await fetch(`/api/creators/${encodeURIComponent(creatorId)}/public`);
+        const contentType = res.headers.get('content-type') || '';
+        if (res.ok && contentType.includes('application/json')) {
+            return await res.json();
+        }
+    } catch (e) {
+        console.warn("Could not fetch public creator status:", e);
+    }
+    return { claimed: false, verified: false, payoutsEnabled: false, creator: null };
+};
+
+export const getCreatorByHandle = async (handle: string): Promise<PublicCreatorStatus> => {
+    const normalized = handle.replace(/^@+/, '').trim();
+    if (!normalized) {
+        return { claimed: false, verified: false, payoutsEnabled: false, creator: null };
+    }
+    try {
+        const res = await fetch(`/api/creators/by-handle/${encodeURIComponent(normalized)}`);
+        const contentType = res.headers.get('content-type') || '';
+        if (res.ok && contentType.includes('application/json')) {
+            return await res.json();
+        }
+    } catch (e) {
+        console.warn("Could not resolve creator by handle:", e);
+    }
+    return { claimed: false, verified: false, payoutsEnabled: false, creator: null };
+};
+
 export const getFeaturedCreators = async (): Promise<CreatorsResult> => {
+    // 1. Prioritize real claimed & verified Money Me Out creators
+    try {
+        const res = await fetch('/api/creators/featured');
+        const contentType = res.headers.get('content-type') || '';
+        if (res.ok && contentType.includes('application/json')) {
+            const data = await res.json();
+            if (Array.isArray(data.creators) && data.creators.length > 0) {
+                return { creators: data.creators, isError: false };
+            }
+        }
+    } catch (e) {
+        console.warn("Could not load verified featured creators, falling back to YouTube showcase:", e);
+    }
+    // 2. Fallback to YouTube showcase channels (clearly shown as unclaimed until verified)
     return fetchChannelDetailsByIds(FEATURED_CREATOR_IDS);
 };
 

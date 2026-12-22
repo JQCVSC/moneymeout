@@ -42,11 +42,17 @@ const CreatorCard: React.FC<CreatorCardProps> = ({ creator, onSelect }) => {
                     {creator.description || "YouTube Content Creator"}
                 </p>
                 <div className="w-full mt-4 pt-3.5 border-t border-white/5 flex items-center justify-between text-xs text-slate-400">
-                    <span className="font-medium text-slate-400">
-                        {creator.subscribers ? `${Number(creator.subscribers).toLocaleString()} subs` : 'Verified Creator'}
+                    <span className="font-medium text-slate-400 flex items-center gap-1.5">
+                        {creator.verified ? (
+                            <span className="text-emerald-400 font-bold">✓ Verified</span>
+                        ) : creator.subscribers ? (
+                            `${Number(creator.subscribers).toLocaleString()} subs`
+                        ) : (
+                            'YouTube Channel'
+                        )}
                     </span>
                     <span className="text-emerald-400 font-bold group-hover:translate-x-0.5 transition-transform flex items-center gap-1">
-                        Support &rarr;
+                        {creator.verified ? 'Support →' : 'View →'}
                     </span>
                 </div>
             </div>

@@ -62,6 +62,113 @@ const MIN_PAYMENT_USD = 1;
 const MAX_PAYMENT_USD = 10000;
 const MIN_WITHDRAWAL_USD = 1;
 const MAX_WITHDRAWAL_USD = 10000;
+const PLATFORM_FEE_RATE = 0.05; // 5% platform fee
+const STRIPE_PERCENT_RATE = 0.029; // 2.9% standard US Stripe card rate
+const STRIPE_FIXED_CENTS = 30; // $0.30 standard US Stripe fixed fee
+
+export interface PaymentBreakdown {
+  tipCents: number;
+  chargeCents: number;
+  platformFeeCents: number;
+  stripeFeeCents: number;
+  creatorNetCents: number;
+  coverFees: boolean;
+  tipAmount: number;
+  grossAmount: number;
+  platformFee: number;
+  stripeFee: number;
+  creatorNetAmount: number;
+}
+
+export function calculatePaymentBreakdown(tipAmountUsd: number, coverFees = false): PaymentBreakdown {
+  const tipCents = Math.round(tipAmountUsd * 100);
+  const platformFeeCents = Math.round(tipCents * PLATFORM_FEE_RATE);
+
+  let chargeCents: number;
+  let stripeFeeCents: number;
+  let creatorNetCents: number;
+
+  if (coverFees) {
+    creatorNetCents = tipCents;
+    chargeCents = Math.ceil((tipCents + platformFeeCents + STRIPE_FIXED_CENTS) / (1 - STRIPE_PERCENT_RATE));
+    stripeFeeCents = Math.max(0, chargeCents - creatorNetCents - platformFeeCents);
+  } else {
+    chargeCents = tipCents;
+    stripeFeeCents = Math.round(chargeCents * STRIPE_PERCENT_RATE) + STRIPE_FIXED_CENTS;
+    creatorNetCents = Math.max(0, chargeCents - platformFeeCents - stripeFeeCents);
+  }
+
+  return {
+    tipCents,
+    chargeCents,
+    platformFeeCents,
+    stripeFeeCents,
+    creatorNetCents,
+    coverFees,
+    tipAmount: Number((tipCents / 100).toFixed(2)),
+    grossAmount: Number((chargeCents / 100).toFixed(2)),
+    platformFee: Number((platformFeeCents / 100).toFixed(2)),
+    stripeFee: Number((stripeFeeCents / 100).toFixed(2)),
+    creatorNetAmount: Number((creatorNetCents / 100).toFixed(2)),
+  };
+}
+
+function resolveVerifiedBreakdown(
+  verifiedChargeCents: number,
+  metadata: Record<string, string | undefined>
+): PaymentBreakdown {
+  const coverFees = metadata?.coverFees === "true";
+  if (coverFees && metadata?.tipCents) {
+    const parsedTipCents = parseInt(metadata.tipCents, 10);
+    if (Number.isInteger(parsedTipCents) && parsedTipCents >= MIN_PAYMENT_USD * 100 && parsedTipCents <= MAX_PAYMENT_USD * 100) {
+      const expected = calculatePaymentBreakdown(parsedTipCents / 100, true);
+      if (verifiedChargeCents >= expected.chargeCents) {
+        return {
+          ...expected,
+          chargeCents: verifiedChargeCents,
+          grossAmount: Number((verifiedChargeCents / 100).toFixed(2)),
+        };
+      }
+    }
+  }
+  return calculatePaymentBreakdown(verifiedChargeCents / 100, false);
+}
+
+function sanitizeHttpUrl(rawUrl: unknown): string {
+  if (typeof rawUrl !== "string") return "";
+  let trimmed = rawUrl.trim();
+  if (trimmed.startsWith("//")) trimmed = "https:" + trimmed;
+  if (!trimmed.startsWith("https://") && !trimmed.startsWith("http://")) return "";
+  return trimmed.slice(0, 2048);
+}
+
+function normalizeHandle(rawHandle: unknown, fallbackId: string): { handle: string; handleLower: string } {
+  const raw = (typeof rawHandle === "string" ? rawHandle.trim() : "") || fallbackId;
+  const withoutAt = raw.replace(/^@+/, "").trim();
+  const safeSlug = withoutAt || fallbackId;
+  const handle = `@${safeSlug}`.slice(0, 50);
+  const handleLower = handle.replace(/^@/, "").toLowerCase();
+  return { handle, handleLower };
+}
+
+function toPublicCreatorProfile(id: string, data: Record<string, any>) {
+  return {
+    id,
+    name: data.name || "Creator",
+    handle: data.handle || `@${id}`,
+    subscribers: typeof data.subscribers === "number" ? data.subscribers : 0,
+    description: data.description || "",
+    avatarUrl: data.avatarUrl || "",
+    bannerUrl: data.bannerUrl || "",
+    balance: Number(data.balance || 0),
+    totalEarnings: Number(data.totalEarnings || 0),
+    verified: Boolean(data.verified),
+    claimed: Boolean(data.ownerUid),
+    stripeOnboardingComplete: Boolean(data.stripeOnboardingComplete),
+    goalTitle: typeof data.goalTitle === "string" ? data.goalTitle : "",
+    goalAmount: typeof data.goalAmount === "number" ? data.goalAmount : 0,
+  };
+}
 
 function parseValidUsdAmount(rawAmount: unknown, min: number, max: number): number | null {
   if (typeof rawAmount !== "number" || !Number.isFinite(rawAmount)) {
@@ -90,6 +197,7 @@ export interface ServerDeps {
   db?: typeof adminDb;
   getStripe?: () => Stripe;
   fieldValue?: typeof FieldValue;
+  fetchImpl?: typeof fetch;
 }
 
 function createRequireAuth(authService: Pick<typeof adminAuth, "verifyIdToken">) {
@@ -115,6 +223,137 @@ function createRequireAuth(authService: Pick<typeof adminAuth, "verifyIdToken">)
       return res.status(401).json({ error: "Invalid or expired authentication token" });
     }
   };
+}
+
+function createOptionalAuth(authService: Pick<typeof adminAuth, "verifyIdToken">) {
+  return async function optionalAuth(
+    req: AuthenticatedRequest,
+    res: express.Response,
+    next: express.NextFunction
+  ) {
+    const authHeader = req.headers.authorization;
+    if (!authHeader) {
+      return next();
+    }
+    if (!authHeader.startsWith("Bearer ")) {
+      return res.status(401).json({ error: "Invalid Authorization header" });
+    }
+    const idToken = authHeader.slice("Bearer ".length).trim();
+    if (!idToken) {
+      return res.status(401).json({ error: "Missing Firebase ID token" });
+    }
+    try {
+      const decodedToken = await authService.verifyIdToken(idToken);
+      req.authUser = decodedToken;
+      next();
+    } catch (err: any) {
+      console.error("Optional Firebase ID token verification failed:", err?.message || err);
+      return res.status(401).json({ error: "Invalid or expired authentication token" });
+    }
+  };
+}
+
+interface VerifiedYouTubeChannel {
+  id: string;
+  name: string;
+  handle: string;
+  handleLower: string;
+  subscribers: number;
+  description: string;
+  avatarUrl: string;
+  bannerUrl: string;
+}
+
+async function fetchOwnedYouTubeChannels(
+  googleAccessToken: string,
+  authUser: DecodedIdToken,
+  fetchFn: typeof fetch
+): Promise<{ channels: VerifiedYouTubeChannel[]; error?: string; status?: number }> {
+  if (typeof googleAccessToken !== "string" || !googleAccessToken.trim() || googleAccessToken.length > 4096) {
+    return { channels: [], error: "Missing or invalid Google OAuth access token", status: 400 };
+  }
+  const cleanToken = googleAccessToken.trim();
+
+  // 1. Validate Google OAuth token & required YouTube scope
+  const tokenInfoRes = await fetchFn(
+    `https://www.googleapis.com/oauth2/v3/tokeninfo?access_token=${encodeURIComponent(cleanToken)}`
+  );
+  if (!tokenInfoRes.ok) {
+    return { channels: [], error: "Google OAuth token is invalid or expired. Please sign in again.", status: 401 };
+  }
+  const tokenInfo: any = await tokenInfoRes.json();
+  const scopeStr = typeof tokenInfo?.scope === "string" ? tokenInfo.scope : "";
+  const hasYouTubeScope =
+    scopeStr.includes("https://www.googleapis.com/auth/youtube.readonly") ||
+    scopeStr.includes("https://www.googleapis.com/auth/youtube");
+  if (!hasYouTubeScope) {
+    return {
+      channels: [],
+      error: "YouTube read-only permission was not granted. Please approve YouTube channel access to verify ownership.",
+      status: 403,
+    };
+  }
+
+  // Ensure token email matches authenticated user email (skipping YouTube Brand Account synthetic emails)
+  const tokenEmail = typeof tokenInfo?.email === "string" ? tokenInfo.email.trim().toLowerCase() : "";
+  const authEmail = typeof authUser?.email === "string" ? authUser.email.trim().toLowerCase() : "";
+  if (
+    tokenEmail &&
+    authEmail &&
+    !tokenEmail.endsWith("@pages.plusgoogle.com") &&
+    tokenEmail !== authEmail
+  ) {
+    return {
+      channels: [],
+      error: "Google OAuth token does not match the signed-in account.",
+      status: 403,
+    };
+  }
+
+  // 2. Fetch channels genuinely owned by this OAuth token
+  const ytRes = await fetchFn(
+    "https://www.googleapis.com/youtube/v3/channels?part=snippet,statistics,brandingSettings&mine=true&maxResults=25",
+    {
+      headers: {
+        Authorization: `Bearer ${cleanToken}`,
+      },
+    }
+  );
+  if (!ytRes.ok) {
+    return {
+      channels: [],
+      error: "Could not verify YouTube channel ownership with Google. Please try again.",
+      status: ytRes.status === 401 || ytRes.status === 403 ? 403 : 502,
+    };
+  }
+  const ytData: any = await ytRes.json();
+  const items = Array.isArray(ytData?.items) ? ytData.items : [];
+
+  const channels: VerifiedYouTubeChannel[] = items
+    .filter((item: any) => typeof item?.id === "string" && item.id.trim().length > 0 && item.id.trim().length <= 128)
+    .map((item: any) => {
+      const id = item.id.trim();
+      const { handle, handleLower } = normalizeHandle(item.snippet?.customUrl, id);
+      const rawBanner = item.brandingSettings?.image?.bannerExternalUrl;
+      const bannerUrl = sanitizeHttpUrl(
+        rawBanner ? `${rawBanner}=w1707-fcrop64=1,00005a57ffffa5a8-k-c0xffffffff-no-nd-rj` : ""
+      );
+      const avatarUrl = sanitizeHttpUrl(
+        item.snippet?.thumbnails?.high?.url || item.snippet?.thumbnails?.default?.url || ""
+      );
+      return {
+        id,
+        name: String(item.snippet?.title || "Creator").trim().slice(0, 100) || "Creator",
+        handle,
+        handleLower,
+        subscribers: Math.max(0, parseInt(String(item.statistics?.subscriberCount || "0"), 10) || 0),
+        description: String(item.snippet?.description || "").slice(0, 5000),
+        avatarUrl,
+        bannerUrl,
+      };
+    });
+
+  return { channels };
 }
 
 function createRateLimiter(options: {
@@ -157,7 +396,7 @@ function createRateLimiter(options: {
 
 async function updateCreatorBalanceAndNotify(
   creatorId: string,
-  amount: number,
+  breakdown: PaymentBreakdown,
   message: string,
   fanName: string,
   fanId: string | null,
@@ -170,6 +409,12 @@ async function updateCreatorBalanceAndNotify(
     const creatorRef = db.collection("creators").doc(creatorId);
     const donationRef = creatorRef.collection("donations").doc(paymentIntentId);
     const notificationRef = creatorRef.collection("notifications").doc();
+    const netAmount = breakdown.creatorNetAmount;
+
+    if (netAmount <= 0) {
+      console.warn(`Skipping zero-net payment ${paymentIntentId} for creator ${creatorId}`);
+      return;
+    }
 
     const effectiveFanId = (fanId && typeof fanId === "string" && fanId.trim() !== "")
       ? fanId.trim()
@@ -198,8 +443,8 @@ async function updateCreatorBalanceAndNotify(
       transaction.set(
         creatorRef,
         {
-          balance: Number((currentBalance + amount).toFixed(2)),
-          totalEarnings: Number((currentTotalEarnings + amount).toFixed(2)),
+          balance: Number((currentBalance + netAmount).toFixed(2)),
+          totalEarnings: Number((currentTotalEarnings + netAmount).toFixed(2)),
           lastUpdated: fieldValue.serverTimestamp(),
           name: metadata?.creatorName || creatorDoc.data()?.name || "Unknown Creator",
           handle: metadata?.creatorHandle || creatorDoc.data()?.handle || "",
@@ -210,7 +455,12 @@ async function updateCreatorBalanceAndNotify(
 
       // Log the donation using the Payment Intent ID as the unique Doc ID
       transaction.set(donationRef, {
-        amount: amount,
+        amount: netAmount,
+        tipAmount: breakdown.tipAmount,
+        grossAmount: breakdown.grossAmount,
+        platformFee: breakdown.platformFee,
+        stripeFee: breakdown.stripeFee,
+        coverFees: breakdown.coverFees,
         fanName: fanName,
         fanId: effectiveFanId,
         message: message,
@@ -218,7 +468,7 @@ async function updateCreatorBalanceAndNotify(
         stripePaymentIntentId: paymentIntentId,
       });
 
-      // Log payout receipt under the fan's user profile so non-creators can view their total payouts
+      // Log payout receipt under the fan's user profile so signed-in fans can view their total support
       if (effectiveFanId) {
         const payoutRef = db
           .collection("users")
@@ -226,7 +476,7 @@ async function updateCreatorBalanceAndNotify(
           .collection("payouts")
           .doc(paymentIntentId);
         transaction.set(payoutRef, {
-          amount: amount,
+          amount: breakdown.grossAmount,
           creatorName: metadata?.creatorName || "Creator",
           creatorId: creatorId,
           timestamp: fieldValue.serverTimestamp(),
@@ -237,10 +487,10 @@ async function updateCreatorBalanceAndNotify(
       // Create a notification for the creator
       transaction.set(notificationRef, {
         type: "donation",
-        title: "New Donation!",
-        content: `${fanName} sent you $${amount.toFixed(2)}`,
+        title: "New Support!",
+        content: `${fanName} sent you $${netAmount.toFixed(2)} net ($${breakdown.tipAmount.toFixed(2)} tip)`,
         message: message,
-        amount: amount,
+        amount: netAmount,
         fanName: fanName,
         isRead: false,
         timestamp: fieldValue.serverTimestamp(),
@@ -259,7 +509,7 @@ async function updateCreatorBalanceAndNotify(
           const payoutSnap = await payoutRef.get();
           if (!payoutSnap.exists) {
             await payoutRef.set({
-              amount: amount,
+              amount: breakdown.grossAmount,
               creatorName: metadata?.creatorName || "Creator",
               creatorId: creatorId,
               timestamp: fieldValue.serverTimestamp(),
@@ -276,7 +526,7 @@ async function updateCreatorBalanceAndNotify(
     }
 
     console.log(
-      `Successfully updated balance for creator ${creatorId} by $${amount}`
+      `Successfully credited creator ${creatorId} by $${netAmount.toFixed(2)} net (gross $${breakdown.grossAmount.toFixed(2)})`
     );
   } catch (error) {
     console.error("Error updating Firestore after payment:", error);
@@ -341,12 +591,17 @@ async function handleChargeRefunded(
     if (refundSnap.exists || !creatorSnap.exists) return;
 
     const previouslyRefunded = Number(donationSnap.data()?.refundedAmount || 0);
-    const deltaUsd = Number((totalRefundedUsd - previouslyRefunded).toFixed(2));
+    const originalNet = Number(donationSnap.data()?.amount || totalRefundedUsd);
+    const originalGross = Number(donationSnap.data()?.grossAmount || originalNet || totalRefundedUsd);
+    const proportionalRefunded =
+      donationSnap.exists && originalGross > 0
+        ? Math.min(originalNet, Number(((totalRefundedUsd / originalGross) * originalNet).toFixed(2)))
+        : totalRefundedUsd;
+    const deltaUsd = Number((proportionalRefunded - previouslyRefunded).toFixed(2));
     if (deltaUsd <= 0) return;
 
     const currentBalance = Number(creatorSnap.data()?.balance || 0);
     const currentTotalEarnings = Number(creatorSnap.data()?.totalEarnings || 0);
-    const originalAmount = Number(donationSnap.data()?.amount || totalRefundedUsd);
 
     transaction.update(creatorRef, {
       balance: Number((currentBalance - deltaUsd).toFixed(2)),
@@ -356,8 +611,8 @@ async function handleChargeRefunded(
 
     if (donationSnap.exists) {
       transaction.update(donationRef, {
-        refundedAmount: totalRefundedUsd,
-        refunded: totalRefundedUsd >= originalAmount,
+        refundedAmount: proportionalRefunded,
+        refunded: proportionalRefunded >= originalNet,
         lastUpdated: fieldValue.serverTimestamp(),
       });
     }
@@ -367,7 +622,8 @@ async function handleChargeRefunded(
       chargeId: charge.id,
       paymentIntentId,
       amount: deltaUsd,
-      totalRefunded: totalRefundedUsd,
+      grossRefunded: totalRefundedUsd,
+      totalRefunded: proportionalRefunded,
       timestamp: fieldValue.serverTimestamp(),
     });
 
@@ -514,19 +770,92 @@ export function configureApiRoutes(app: express.Application, deps: ServerDeps = 
   const db = deps.db || adminDb;
   const stripeProvider = deps.getStripe || getStripe;
   const fieldValue = deps.fieldValue || FieldValue;
+  const fetchFn = deps.fetchImpl || fetch;
   const requireAuth = createRequireAuth(authService);
+  const optionalAuth = createOptionalAuth(authService);
 
+  app.disable("x-powered-by");
   app.set("trust proxy", 1);
+
+  // App-level IP blocklist (configurable via BLOCKED_IPS comma-separated env var)
+  const defaultBlockedIps = ["194.48.154.38"];
+  const envBlockedIps = (process.env.BLOCKED_IPS || "")
+    .split(",")
+    .map((ip) => ip.trim())
+    .filter(Boolean);
+  const blockedIps = new Set<string>([...defaultBlockedIps, ...envBlockedIps]);
+
+  const getClientIp = (req: express.Request): string => {
+    const xff = req.headers["x-forwarded-for"];
+    if (typeof xff === "string" && xff.trim()) {
+      return xff.split(",")[0].trim();
+    }
+    return (req.ip || "").replace(/^::ffff:/, "");
+  };
+
+  app.use((req, res, next) => {
+    const clientIp = getClientIp(req);
+    if (clientIp && blockedIps.has(clientIp)) {
+      return res.status(403).json({ error: "Forbidden" });
+    }
+    next();
+  });
+
+  // Security headers for all responses
+  app.use((req, res, next) => {
+    res.setHeader("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("X-Frame-Options", "DENY");
+    res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+    res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+    res.setHeader(
+      "Content-Security-Policy",
+      [
+        "default-src 'self'",
+        "script-src 'self' 'unsafe-inline' https://js.stripe.com https://apis.google.com https://www.gstatic.com",
+        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+        "font-src 'self' https://fonts.gstatic.com data:",
+        "img-src 'self' data: blob: https:",
+        "connect-src 'self' https://api.stripe.com https://*.googleapis.com https://*.firebaseio.com https://*.cloudfunctions.net wss://*.firebaseio.com",
+        "frame-src 'self' https://js.stripe.com https://hooks.stripe.com https://cash-me-out-2.firebaseapp.com https://accounts.google.com",
+        "object-src 'none'",
+        "base-uri 'self'",
+        "frame-ancestors 'none'",
+      ].join("; ")
+    );
+    next();
+  });
+
+  // Global per-IP rate limiter (excludes Stripe webhook)
+  const globalLimiter = createRateLimiter({
+    windowMs: 60_000,
+    maxRequests: 120,
+    keyGenerator: (req) => getClientIp(req) || "unknown",
+    message: "Too many requests. Please slow down and try again shortly.",
+  });
+  app.use((req, res, next) => {
+    if (req.path === "/api/webhook") return next();
+    return globalLimiter(req as AuthenticatedRequest, res, next);
+  });
+
+  const youtubeLimiter = createRateLimiter({
+    windowMs: 60_000,
+    maxRequests: 30,
+    keyGenerator: (req) => getClientIp(req) || "unknown",
+    message: "Too many YouTube requests. Please wait a minute and try again.",
+  });
 
   const paymentIntentLimiter = createRateLimiter({
     windowMs: 60_000,
     maxRequests: 20,
+    keyGenerator: (req) => req.authUser?.uid || getClientIp(req) || "unknown",
     message: "Too many payment attempts. Please wait a minute and try again.",
   });
 
   const confirmPaymentLimiter = createRateLimiter({
     windowMs: 60_000,
     maxRequests: 15,
+    keyGenerator: (req) => req.authUser?.uid || getClientIp(req) || "unknown",
     message: "Too many payment confirmation attempts. Please wait a minute.",
   });
 
@@ -594,17 +923,17 @@ export function configureApiRoutes(app: express.Application, deps: ServerDeps = 
             paymentIntent.amount_received > 0
               ? paymentIntent.amount_received
               : paymentIntent.amount;
-          const amount = verifiedCents / 100;
 
-          if (amount > 0) {
+          if (verifiedCents > 0) {
+            const breakdown = resolveVerifiedBreakdown(verifiedCents, metadata);
             const creatorId = metadata.creatorId;
             const message = metadata.message || "";
-            const fanName = metadata.fanName || "Anonymous";
+            const fanName = metadata.fanName || "Supporter";
             const fanId = metadata.fanId || null;
 
             await updateCreatorBalanceAndNotify(
               creatorId,
-              amount,
+              breakdown,
               message,
               fanName,
               fanId,
@@ -682,7 +1011,7 @@ export function configureApiRoutes(app: express.Application, deps: ServerDeps = 
         if (allowedOrigins.has(origin)) {
           return callback(null, true);
         }
-        return callback(new Error("Not allowed by CORS"));
+        return callback(null, false);
       },
       credentials: true,
     })
@@ -691,32 +1020,46 @@ export function configureApiRoutes(app: express.Application, deps: ServerDeps = 
 
   // Contact Form API
   app.post("/api/contact", contactLimiter, async (req, res) => {
-    const { name, email, subject, message } = req.body;
+    const { name, email, subject, message } = req.body || {};
 
-    // Robust Validation
-    if (!name || !email || !subject || !message) {
+    // Robust Type & Presence Validation
+    if (
+      typeof name !== "string" ||
+      typeof email !== "string" ||
+      typeof subject !== "string" ||
+      typeof message !== "string"
+    ) {
+      return res.status(400).json({ error: "Invalid or missing required fields" });
+    }
+
+    const cleanName = name.replace(/[\r\n]+/g, " ").trim();
+    const cleanEmail = email.replace(/[\r\n]+/g, "").trim();
+    const cleanSubject = subject.replace(/[\r\n]+/g, " ").trim();
+    const cleanMessage = message.trim();
+
+    if (!cleanName || !cleanEmail || !cleanSubject || !cleanMessage) {
       return res.status(400).json({ error: "Missing required fields" });
     }
 
     const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-    if (!emailRegex.test(email)) {
+    if (!emailRegex.test(cleanEmail) || cleanEmail.length > 256) {
       return res.status(400).json({ error: "Invalid email format" });
     }
 
-    if (name.length > 100 || subject.length > 200 || message.length > 2000) {
+    if (cleanName.length > 100 || cleanSubject.length > 200 || cleanMessage.length > 2000) {
       return res.status(400).json({ error: "Input exceeds allowed length" });
     }
 
     try {
       if (!process.env.GMAIL_USER || !process.env.GMAIL_APP_PASSWORD) {
         console.warn("Gmail credentials not configured. Storing contact message to Firestore.");
-        const contactRef = adminDb.collection("contact_messages").doc();
+        const contactRef = db.collection("contact_messages").doc();
         await contactRef.set({
-          name,
-          email,
-          subject,
-          message,
-          timestamp: FieldValue.serverTimestamp(),
+          name: cleanName,
+          email: cleanEmail,
+          subject: cleanSubject,
+          message: cleanMessage,
+          timestamp: fieldValue.serverTimestamp(),
         });
         return res.json({ success: true });
       }
@@ -730,11 +1073,11 @@ export function configureApiRoutes(app: express.Application, deps: ServerDeps = 
       });
 
       const mailOptions = {
-        from: `"${name}" <${email}>`,
+        from: `"Money Me Out Contact" <${process.env.GMAIL_USER}>`,
         to: "contactcashmeout@gmail.com",
-        subject: `[Contact Form] ${subject}`,
-        text: `Name: ${name}\nEmail: ${email}\n\nMessage:\n${message}`,
-        replyTo: email
+        subject: `[Contact Form] ${cleanSubject}`,
+        text: `Name: ${cleanName}\nEmail: ${cleanEmail}\n\nMessage:\n${cleanMessage}`,
+        replyTo: cleanEmail,
       };
 
       await transporter.sendMail(mailOptions);
@@ -752,22 +1095,37 @@ export function configureApiRoutes(app: express.Application, deps: ServerDeps = 
 
     const apiKey = process.env.YOUTUBE_API_KEY || process.env.YOUTUBE_KEY;
     if (!apiKey) {
-      return res.status(500).json({ error: "YOUTUBE_API_KEY environment variable is not set on the server." });
+      return res.status(500).json({ error: "YouTube proxy is not configured." });
     }
+
+    const parsedMax = Math.min(Math.max(parseInt(String(maxResults || "12"), 10) || 12, 1), 25);
 
     try {
       let targetUrl = "";
       if (endpoint === "channels") {
-        const channelIds = (ids || id || "") as string;
-        targetUrl = `https://www.googleapis.com/youtube/v3/channels?part=${encodeURIComponent((part || "snippet,statistics,brandingSettings") as string)}&id=${encodeURIComponent(channelIds)}&key=${apiKey}`;
+        const channelIds = String(ids || id || "").trim();
+        if (!channelIds || channelIds.length > 512) {
+          return res.status(400).json({ error: "Invalid channel ids" });
+        }
+        const safePart = String(part || "snippet,statistics,brandingSettings").slice(0, 100);
+        targetUrl = `https://www.googleapis.com/youtube/v3/channels?part=${encodeURIComponent(safePart)}&id=${encodeURIComponent(channelIds)}&key=${apiKey}`;
       } else if (endpoint === "search") {
         if (channelId) {
-          targetUrl = `https://www.googleapis.com/youtube/v3/search?part=snippet&channelId=${encodeURIComponent(channelId as string)}&order=date&type=video&maxResults=${encodeURIComponent((maxResults || "12") as string)}&key=${apiKey}`;
+          const safeChannelId = String(channelId).trim();
+          if (!/^[A-Za-z0-9_-]{1,128}$/.test(safeChannelId)) {
+            return res.status(400).json({ error: "Invalid channelId" });
+          }
+          targetUrl = `https://www.googleapis.com/youtube/v3/search?part=snippet&channelId=${encodeURIComponent(safeChannelId)}&order=date&type=video&maxResults=${parsedMax}&key=${apiKey}`;
         } else {
-          targetUrl = `https://www.googleapis.com/youtube/v3/search?part=snippet&q=${encodeURIComponent((q || "") as string)}&type=${encodeURIComponent((type || "channel") as string)}&maxResults=${encodeURIComponent((maxResults || "12") as string)}&key=${apiKey}`;
+          const safeQ = String(q || "").trim();
+          if (!safeQ || safeQ.length > 200) {
+            return res.status(400).json({ error: "Invalid search query" });
+          }
+          const safeType = type === "video" ? "video" : "channel";
+          targetUrl = `https://www.googleapis.com/youtube/v3/search?part=snippet&q=${encodeURIComponent(safeQ)}&type=${safeType}&maxResults=${parsedMax}&key=${apiKey}`;
         }
       } else {
-        return res.status(400).json({ error: `Unsupported endpoint: ${endpoint}` });
+        return res.status(400).json({ error: "Unsupported endpoint" });
       }
 
       const ytRes = await fetch(targetUrl);
@@ -775,25 +1133,25 @@ export function configureApiRoutes(app: express.Application, deps: ServerDeps = 
       return res.status(ytRes.status).json(ytData);
     } catch (err: any) {
       console.error("YouTube root proxy error:", err);
-      return res.status(500).json({ error: err.message || "Proxy request failed" });
+      return res.status(500).json({ error: "Proxy request failed" });
     }
   };
 
-  app.get("/", handleYouTubeEndpoint);
-  app.get("/youtubeApiProxy", handleYouTubeEndpoint);
+  app.get("/", (req, res, next) => (req.query.endpoint ? youtubeLimiter(req as AuthenticatedRequest, res, () => handleYouTubeEndpoint(req, res, next)) : next()));
+  app.get("/youtubeApiProxy", youtubeLimiter, handleYouTubeEndpoint);
 
   // YouTube API Proxy Endpoints using process.env.YOUTUBE_API_KEY or process.env.YOUTUBE_KEY
-  app.get("/api/youtube/channels", async (req, res) => {
+  app.get("/api/youtube/channels", youtubeLimiter, async (req, res) => {
     const apiKey = process.env.YOUTUBE_API_KEY || process.env.YOUTUBE_KEY;
     if (!apiKey) {
-      return res.status(500).json({ error: "YOUTUBE_API_KEY environment variable is not set on the server." });
+      return res.status(500).json({ error: "YouTube proxy is not configured." });
     }
-    const { ids } = req.query;
-    if (!ids) {
-      return res.status(400).json({ error: "Missing required query parameter: ids" });
+    const ids = typeof req.query.ids === "string" ? req.query.ids.trim() : "";
+    if (!ids || ids.length > 512) {
+      return res.status(400).json({ error: "Invalid or missing query parameter: ids" });
     }
     try {
-      const url = `https://www.googleapis.com/youtube/v3/channels?part=snippet,statistics,brandingSettings&id=${encodeURIComponent(ids as string)}&key=${apiKey}`;
+      const url = `https://www.googleapis.com/youtube/v3/channels?part=snippet,statistics,brandingSettings&id=${encodeURIComponent(ids)}&key=${apiKey}`;
       const response = await fetch(url);
       const data = await response.json();
       if (!response.ok) {
@@ -802,21 +1160,21 @@ export function configureApiRoutes(app: express.Application, deps: ServerDeps = 
       res.json(data);
     } catch (error: any) {
       console.error("YouTube Proxy Error (Channels):", error);
-      res.status(500).json({ error: error.message || "Failed to fetch YouTube channel details" });
+      res.status(500).json({ error: "Failed to fetch YouTube channel details" });
     }
   });
 
-  app.get("/api/youtube/search", async (req, res) => {
+  app.get("/api/youtube/search", youtubeLimiter, async (req, res) => {
     const apiKey = process.env.YOUTUBE_API_KEY || process.env.YOUTUBE_KEY;
     if (!apiKey) {
-      return res.status(500).json({ error: "YOUTUBE_API_KEY environment variable is not set on the server." });
+      return res.status(500).json({ error: "YouTube proxy is not configured." });
     }
-    const { q } = req.query;
-    if (!q) {
-      return res.status(400).json({ error: "Missing required query parameter: q" });
+    const q = typeof req.query.q === "string" ? req.query.q.trim() : "";
+    if (!q || q.length > 200) {
+      return res.status(400).json({ error: "Invalid or missing query parameter: q" });
     }
     try {
-      const url = `https://www.googleapis.com/youtube/v3/search?part=snippet&q=${encodeURIComponent(q as string)}&type=channel&maxResults=12&key=${apiKey}`;
+      const url = `https://www.googleapis.com/youtube/v3/search?part=snippet&q=${encodeURIComponent(q)}&type=channel&maxResults=12&key=${apiKey}`;
       const response = await fetch(url);
       const data = await response.json();
       if (!response.ok) {
@@ -825,21 +1183,21 @@ export function configureApiRoutes(app: express.Application, deps: ServerDeps = 
       res.json(data);
     } catch (error: any) {
       console.error("YouTube Proxy Error (Search):", error);
-      res.status(500).json({ error: error.message || "Failed to search YouTube creators" });
+      res.status(500).json({ error: "Failed to search YouTube creators" });
     }
   });
 
-  app.get("/api/youtube/feed", async (req, res) => {
+  app.get("/api/youtube/feed", youtubeLimiter, async (req, res) => {
     const apiKey = process.env.YOUTUBE_API_KEY || process.env.YOUTUBE_KEY;
     if (!apiKey) {
-      return res.status(500).json({ error: "YOUTUBE_API_KEY environment variable is not set on the server." });
+      return res.status(500).json({ error: "YouTube proxy is not configured." });
     }
-    const { channelId } = req.query;
-    if (!channelId) {
-      return res.status(400).json({ error: "Missing required query parameter: channelId" });
+    const channelId = typeof req.query.channelId === "string" ? req.query.channelId.trim() : "";
+    if (!/^[A-Za-z0-9_-]{1,128}$/.test(channelId)) {
+      return res.status(400).json({ error: "Invalid or missing query parameter: channelId" });
     }
     try {
-      const url = `https://www.googleapis.com/youtube/v3/search?part=snippet&channelId=${encodeURIComponent(channelId as string)}&order=date&type=video&maxResults=12&key=${apiKey}`;
+      const url = `https://www.googleapis.com/youtube/v3/search?part=snippet&channelId=${encodeURIComponent(channelId)}&order=date&type=video&maxResults=12&key=${apiKey}`;
       const response = await fetch(url);
       const data = await response.json();
       if (!response.ok) {
@@ -848,14 +1206,315 @@ export function configureApiRoutes(app: express.Application, deps: ServerDeps = 
       res.json(data);
     } catch (error: any) {
       console.error("YouTube Proxy Error (Feed):", error);
-      res.status(500).json({ error: error.message || "Failed to fetch YouTube feed" });
+      res.status(500).json({ error: "Failed to fetch YouTube feed" });
     }
   });
 
-  // API Routes
-  app.post("/api/create-payment-intent", requireAuth, paymentIntentLimiter, async (req: AuthenticatedRequest, res) => {
-    const uid = req.authUser!.uid;
-    const { creator, amount, fanName, message, idempotencyKey: clientIdempotencyKey } = req.body;
+  // Verified YouTube OAuth: Fetch channels genuinely owned by the signed-in Google account
+  app.post("/api/youtube/my-channels", requireAuth, onboardLimiter, async (req: AuthenticatedRequest, res) => {
+    try {
+      const { googleAccessToken } = req.body || {};
+      const result = await fetchOwnedYouTubeChannels(googleAccessToken, req.authUser!, fetchFn);
+      if (result.error) {
+        return res.status(result.status || 400).json({ error: result.error });
+      }
+      res.json({ channels: result.channels });
+    } catch (error: any) {
+      console.error("YouTube OAuth my-channels error:", error);
+      res.status(500).json({ error: "Failed to verify owned YouTube channels" });
+    }
+  });
+
+  // Verified YouTube OAuth: Claim a creator channel only after server-side ownership proof
+  app.post("/api/creators/claim", requireAuth, onboardLimiter, async (req: AuthenticatedRequest, res) => {
+    try {
+      const uid = req.authUser!.uid;
+      const { googleAccessToken, channelId } = req.body || {};
+
+      if (typeof channelId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(channelId.trim())) {
+        return res.status(400).json({ error: "Invalid or missing channelId" });
+      }
+      const targetChannelId = channelId.trim();
+
+      const verification = await fetchOwnedYouTubeChannels(googleAccessToken, req.authUser!, fetchFn);
+      if (verification.error) {
+        return res.status(verification.status || 400).json({ error: verification.error });
+      }
+
+      const ownedChannel = verification.channels.find((ch) => ch.id === targetChannelId);
+      if (!ownedChannel) {
+        return res.status(403).json({
+          error: "Forbidden: Your Google account does not own this YouTube channel.",
+        });
+      }
+
+      const userRef = db.collection("users").doc(uid);
+      const creatorRef = db.collection("creators").doc(targetChannelId);
+      let claimedProfile: any = null;
+
+      await db.runTransaction(async (transaction) => {
+        const [userSnap, creatorSnap] = await Promise.all([
+          transaction.get(userRef),
+          transaction.get(creatorRef),
+        ]);
+
+        const existingUser = userSnap.exists ? userSnap.data() : null;
+        const existingClaimedId = existingUser?.claimedCreator?.id;
+        if (existingClaimedId && existingClaimedId !== targetChannelId) {
+          throw new Error("CONFLICT: This account already owns a different claimed channel.");
+        }
+
+        const existingCreator = creatorSnap.exists ? creatorSnap.data() : null;
+        if (existingCreator?.ownerUid && existingCreator.ownerUid !== uid) {
+          throw new Error("CONFLICT: This YouTube channel is already claimed by another user.");
+        }
+
+        const preservedDescription =
+          existingCreator?.ownerUid === uid && typeof existingCreator?.description === "string" && existingCreator.description.trim()
+            ? existingCreator.description
+            : ownedChannel.description;
+
+        const creatorWrite = {
+          ownerUid: uid,
+          verified: true,
+          verifiedAt: fieldValue.serverTimestamp(),
+          name: ownedChannel.name,
+          handle: ownedChannel.handle,
+          handleLower: ownedChannel.handleLower,
+          subscribers: ownedChannel.subscribers,
+          description: preservedDescription,
+          avatarUrl: ownedChannel.avatarUrl,
+          bannerUrl: ownedChannel.bannerUrl,
+          balance: Number(existingCreator?.balance || 0),
+          totalEarnings: Number(existingCreator?.totalEarnings || 0),
+          stripeOnboardingComplete: Boolean(existingCreator?.stripeOnboardingComplete),
+          lastUpdated: fieldValue.serverTimestamp(),
+        };
+
+        transaction.set(creatorRef, creatorWrite, { merge: true });
+
+        const userClaimedCreator = {
+          id: ownedChannel.id,
+          name: ownedChannel.name,
+          handle: ownedChannel.handle,
+          subscribers: ownedChannel.subscribers,
+          description: preservedDescription,
+          avatarUrl: ownedChannel.avatarUrl,
+          bannerUrl: ownedChannel.bannerUrl,
+          balance: 0,
+        };
+
+        const resolvedEmail = (existingUser?.email || req.authUser?.email || "").trim();
+        const resolvedName = (
+          existingUser?.name ||
+          req.authUser?.name ||
+          (resolvedEmail ? resolvedEmail.split("@")[0] : "Creator")
+        ).slice(0, 100);
+
+        transaction.set(
+          userRef,
+          {
+            uid,
+            email: resolvedEmail,
+            name: resolvedName,
+            claimedCreator: userClaimedCreator,
+          },
+          { merge: true }
+        );
+
+        claimedProfile = {
+          ...userClaimedCreator,
+          verified: true,
+          claimed: true,
+          balance: creatorWrite.balance,
+          totalEarnings: creatorWrite.totalEarnings,
+          stripeOnboardingComplete: creatorWrite.stripeOnboardingComplete,
+        };
+      });
+
+      res.json({ success: true, creator: claimedProfile });
+    } catch (error: any) {
+      const msg = error?.message || "Failed to claim YouTube channel";
+      if (msg.startsWith("CONFLICT:")) {
+        return res.status(409).json({ error: msg.replace(/^CONFLICT:\s*/, "") });
+      }
+      console.error("Creator claim error:", error);
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // Update authenticated verified creator's public profile (description + funding goal)
+  app.patch("/api/creators/me", requireAuth, onboardLimiter, async (req: AuthenticatedRequest, res) => {
+    try {
+      const uid = req.authUser!.uid;
+      const { description, goalTitle, goalAmount } = req.body || {};
+
+      const creatorUpdates: Record<string, any> = {};
+      const userCreatorUpdates: Record<string, any> = {};
+
+      if (description !== undefined) {
+        if (typeof description !== "string" || description.length > 5000) {
+          return res.status(400).json({ error: "Description must be a string up to 5000 characters" });
+        }
+        creatorUpdates.description = description.trim();
+        userCreatorUpdates["claimedCreator.description"] = description.trim();
+      }
+
+      if (goalTitle !== undefined) {
+        if (typeof goalTitle !== "string" || goalTitle.length > 120) {
+          return res.status(400).json({ error: "Goal title must be a string up to 120 characters" });
+        }
+        creatorUpdates.goalTitle = goalTitle.trim();
+      }
+
+      if (goalAmount !== undefined) {
+        if (goalAmount === null || goalAmount === 0) {
+          creatorUpdates.goalAmount = 0;
+        } else if (typeof goalAmount === "number" && Number.isFinite(goalAmount) && goalAmount > 0 && goalAmount <= 1000000) {
+          creatorUpdates.goalAmount = Number(goalAmount.toFixed(2));
+        } else {
+          return res.status(400).json({ error: "Goal amount must be a number between 0 and 1,000,000" });
+        }
+      }
+
+      if (Object.keys(creatorUpdates).length === 0) {
+        return res.status(400).json({ error: "No valid profile fields provided to update" });
+      }
+
+      const userRef = db.collection("users").doc(uid);
+      const userSnap = await userRef.get();
+      const creatorId = userSnap.data()?.claimedCreator?.id;
+      if (!creatorId) {
+        return res.status(403).json({ error: "No claimed creator channel associated with this account" });
+      }
+
+      const creatorRef = db.collection("creators").doc(creatorId);
+      const creatorSnap = await creatorRef.get();
+      if (!creatorSnap.exists || creatorSnap.data()?.ownerUid !== uid) {
+        return res.status(403).json({ error: "Forbidden: You do not own this creator profile" });
+      }
+
+      const batch = db.batch();
+      batch.update(creatorRef, {
+        ...creatorUpdates,
+        lastUpdated: fieldValue.serverTimestamp(),
+      });
+      if (Object.keys(userCreatorUpdates).length > 0) {
+        batch.update(userRef, userCreatorUpdates);
+      }
+      await batch.commit();
+
+      res.json({ success: true, updates: creatorUpdates });
+    } catch (error: any) {
+      console.error("Update creator profile error:", error);
+      res.status(500).json({ error: error.message || "Failed to update profile" });
+    }
+  });
+
+  // Public discovery: Verified creators on Money Me Out
+  app.get("/api/creators/featured", youtubeLimiter, async (_req, res) => {
+    try {
+      const creatorsSnap = await db
+        .collection("creators")
+        .where("verified", "==", true)
+        .limit(24)
+        .get();
+      const verifiedCreators = creatorsSnap.docs
+        .map((d) => ({ id: d.id, data: d.data() || {} }))
+        .filter(({ data }) => Boolean(data.ownerUid) && Boolean(data.verified))
+        .sort((a, b) => Number(b.data.totalEarnings || 0) - Number(a.data.totalEarnings || 0))
+        .slice(0, 12)
+        .map(({ id, data }) => toPublicCreatorProfile(id, data));
+
+      res.json({ creators: verifiedCreators });
+    } catch (error: any) {
+      console.error("Error fetching featured verified creators:", error);
+      res.status(500).json({ error: "Failed to load verified creators" });
+    }
+  });
+
+  // Public vanity handle lookup: GET /api/creators/by-handle/:handle
+  app.get("/api/creators/by-handle/:handle", youtubeLimiter, async (req, res) => {
+    const rawHandle = typeof req.params.handle === "string" ? decodeURIComponent(req.params.handle).trim() : "";
+    const normalized = rawHandle.replace(/^@+/, "").toLowerCase();
+    if (!/^[a-z0-9._-]{1,64}$/.test(normalized)) {
+      return res.status(400).json({ error: "Invalid creator handle" });
+    }
+
+    try {
+      let creatorsSnap = await db
+        .collection("creators")
+        .where("handleLower", "==", normalized)
+        .limit(5)
+        .get();
+
+      let match = creatorsSnap.docs.find((d) => Boolean(d.data()?.ownerUid));
+
+      // Fallback for legacy creator documents created before handleLower was indexed
+      if (!match) {
+        const legacySnap = await db
+          .collection("creators")
+          .where("handle", "==", `@${rawHandle.replace(/^@+/, "")}`)
+          .limit(5)
+          .get();
+        match = legacySnap.docs.find((d) => Boolean(d.data()?.ownerUid));
+      }
+
+      if (!match) {
+        return res.status(404).json({ claimed: false, verified: false, payoutsEnabled: false, creator: null });
+      }
+
+      const data = match.data() || {};
+      res.json({
+        claimed: Boolean(data.ownerUid),
+        verified: Boolean(data.ownerUid) && Boolean(data.verified),
+        payoutsEnabled: Boolean(data.stripeOnboardingComplete),
+        creator: toPublicCreatorProfile(match.id, data),
+      });
+    } catch (error: any) {
+      console.error("Error looking up creator by handle:", error);
+      res.status(500).json({ error: "Failed to resolve creator handle" });
+    }
+  });
+
+  // Public verified creator profile + claim/payout status lookup by ID
+  app.get("/api/creators/:id/public", youtubeLimiter, async (req, res) => {
+    const creatorId = typeof req.params.id === "string" ? req.params.id.trim() : "";
+    if (!/^[A-Za-z0-9_-]{1,128}$/.test(creatorId)) {
+      return res.status(400).json({ error: "Invalid creator id" });
+    }
+    try {
+      const creatorSnap = await db.collection("creators").doc(creatorId).get();
+      if (!creatorSnap.exists) {
+        return res.json({ claimed: false, verified: false, payoutsEnabled: false, creator: null });
+      }
+      const data = creatorSnap.data() || {};
+      const claimed = Boolean(data.ownerUid);
+      const verified = claimed && Boolean(data.verified);
+      return res.json({
+        claimed,
+        verified,
+        payoutsEnabled: claimed && Boolean(data.stripeOnboardingComplete),
+        creator: claimed ? toPublicCreatorProfile(creatorId, data) : null,
+      });
+    } catch (error: any) {
+      console.error("Error fetching public creator profile:", error);
+      res.status(500).json({ error: "Failed to fetch creator status" });
+    }
+  });
+
+  // API Routes — Supports both signed-in fans and frictionless guest checkout
+  app.post("/api/create-payment-intent", optionalAuth, paymentIntentLimiter, async (req: AuthenticatedRequest, res) => {
+    const uid = req.authUser?.uid || null;
+    const {
+      creator,
+      amount,
+      coverFees,
+      fanName,
+      fanEmail,
+      message,
+      idempotencyKey: clientIdempotencyKey,
+    } = req.body || {};
 
     if (!creator || typeof creator.id !== "string" || !creator.id.trim() || creator.id.length > 128) {
       return res.status(400).json({ error: "Invalid or missing creator" });
@@ -869,6 +1528,12 @@ export function configureApiRoutes(app: express.Application, deps: ServerDeps = 
     }
 
     const cleanMessage = typeof message === "string" ? message.trim().slice(0, 500) : "";
+    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    const rawEmail =
+      typeof fanEmail === "string" && fanEmail.trim()
+        ? fanEmail.trim()
+        : req.authUser?.email || "";
+    const cleanFanEmail = rawEmail && emailRegex.test(rawEmail) && rawEmail.length <= 256 ? rawEmail : undefined;
 
     if (!process.env.STRIPE_SECRET_KEY) {
       return res.status(500).json({ error: "Stripe secret key (STRIPE_SECRET_KEY) environment variable is missing on the server." });
@@ -878,48 +1543,61 @@ export function configureApiRoutes(app: express.Application, deps: ServerDeps = 
       const creatorId = creator.id.trim();
       const [creatorSnap, userSnap] = await Promise.all([
         db.collection("creators").doc(creatorId).get(),
-        db.collection("users").doc(uid).get(),
+        uid ? db.collection("users").doc(uid).get() : Promise.resolve(null),
       ]);
 
       const creatorData = creatorSnap.exists ? creatorSnap.data() : null;
-      const creatorStripeAccountId = creatorData?.stripeConnectAccountId;
+      if (!creatorData || !creatorData.ownerUid || !creatorData.verified) {
+        return res.status(400).json({
+          error: "This YouTube channel has not been claimed and verified on Money Me Out yet.",
+        });
+      }
+      if (!creatorData.stripeConnectAccountId || !creatorData.stripeOnboardingComplete) {
+        return res.status(400).json({
+          error: "This creator has not finished connecting their Stripe payout account yet.",
+        });
+      }
 
       const verifiedFanName = (
-        userSnap.data()?.name ||
+        (typeof fanName === "string" && fanName.trim() ? fanName.trim() : "") ||
+        userSnap?.data()?.name ||
         req.authUser?.name ||
-        (typeof fanName === "string" ? fanName.trim() : "") ||
-        "Anonymous"
+        "Supporter"
       ).slice(0, 50);
 
-      // Calculate 5% Platform Fee (in cents)
-      const amountInCents = Math.round(validAmount * 100);
-      const platformFeeInCents = Math.round(amountInCents * 0.05);
+      // Separate Charges & Transfers model:
+      // Platform collects gross charge, credits exact net amount on webhook,
+      // and transfers net balance on creator withdrawal (prevents double-payouts and negative fee margins).
+      const breakdown = calculatePaymentBreakdown(validAmount, Boolean(coverFees));
+      if (breakdown.creatorNetCents <= 0) {
+        return res.status(400).json({ error: "Support amount is too small after processing fees." });
+      }
 
       const paymentIntentOptions: Stripe.PaymentIntentCreateParams = {
-        amount: amountInCents,
+        amount: breakdown.chargeCents,
         currency: "usd",
         automatic_payment_methods: {
           enabled: true,
         },
+        ...(cleanFanEmail ? { receipt_email: cleanFanEmail } : {}),
         metadata: {
+          feeModel: "separate_charges_and_transfers",
           creatorId,
-          creatorName: (creatorData?.name || (typeof creator.name === "string" ? creator.name : "Creator")).slice(0, 100),
-          creatorHandle: (creatorData?.handle || (typeof creator.handle === "string" ? creator.handle : "")).slice(0, 50),
-          creatorAvatar: (creatorData?.avatarUrl || (typeof creator.avatarUrl === "string" ? creator.avatarUrl : "")).slice(0, 500),
-          amount: validAmount.toFixed(2),
+          creatorName: (creatorData.name || (typeof creator.name === "string" ? creator.name : "Creator")).slice(0, 100),
+          creatorHandle: (creatorData.handle || (typeof creator.handle === "string" ? creator.handle : "")).slice(0, 50),
+          creatorAvatar: (creatorData.avatarUrl || (typeof creator.avatarUrl === "string" ? creator.avatarUrl : "")).slice(0, 500),
+          amount: breakdown.tipAmount.toFixed(2),
+          tipCents: String(breakdown.tipCents),
+          chargeCents: String(breakdown.chargeCents),
+          platformFeeCents: String(breakdown.platformFeeCents),
+          stripeFeeCents: String(breakdown.stripeFeeCents),
+          creatorNetCents: String(breakdown.creatorNetCents),
+          coverFees: breakdown.coverFees ? "true" : "false",
           fanName: verifiedFanName,
-          fanId: uid,
+          fanId: uid || "",
           message: cleanMessage,
         },
       };
-
-      // If the creator has a linked Stripe account, we use the 5% platform fee logic
-      if (creatorStripeAccountId && creatorData?.stripeOnboardingComplete) {
-        paymentIntentOptions.application_fee_amount = platformFeeInCents;
-        paymentIntentOptions.transfer_data = {
-          destination: creatorStripeAccountId,
-        };
-      }
 
       const headerKey = req.headers["idempotency-key"];
       const rawClientKey =
@@ -929,30 +1607,35 @@ export function configureApiRoutes(app: express.Application, deps: ServerDeps = 
             ? headerKey.trim()
             : null;
 
+      const actorKey = uid || getClientIp(req) || "guest";
       const timeBucket = Math.floor(Date.now() / 15_000);
       const idempotencyKey =
         rawClientKey && rawClientKey.length <= 255
-          ? `pi_${uid}_${rawClientKey}`.slice(0, 255)
+          ? `pi_${actorKey}_${rawClientKey}`.slice(0, 255)
           : `pi_${crypto
               .createHash("sha256")
-              .update(`${uid}:${creatorId}:${amountInCents}:${cleanMessage}:${timeBucket}`)
+              .update(`${actorKey}:${creatorId}:${breakdown.chargeCents}:${breakdown.coverFees}:${cleanMessage}:${timeBucket}`)
               .digest("hex")}`;
 
       const paymentIntent = await stripeProvider().paymentIntents.create(paymentIntentOptions, {
         idempotencyKey,
       });
 
-      res.json({ clientSecret: paymentIntent.client_secret });
+      res.json({
+        clientSecret: paymentIntent.client_secret,
+        paymentIntentId: paymentIntent.id,
+        breakdown,
+      });
     } catch (error: any) {
       console.error("Stripe Error:", error);
       res.status(500).json({ error: error.message });
     }
   });
 
-  // Strictly protected client confirmation fallback (requires auth + ownership + Stripe metadata as sole source of truth)
-  app.post("/api/confirm-payment", requireAuth, confirmPaymentLimiter, async (req: AuthenticatedRequest, res) => {
-    const uid = req.authUser!.uid;
-    const { paymentIntentId } = req.body;
+  // Strictly protected client confirmation check (supports signed-in fans, creator owners, or guest clientSecret match)
+  app.post("/api/confirm-payment", optionalAuth, confirmPaymentLimiter, async (req: AuthenticatedRequest, res) => {
+    const uid = req.authUser?.uid || null;
+    const { paymentIntentId, clientSecret } = req.body || {};
 
     if (typeof paymentIntentId !== "string" || !paymentIntentId.startsWith("pi_") || paymentIntentId.length > 128) {
       return res.status(400).json({ error: "Invalid or missing paymentIntentId" });
@@ -976,16 +1659,32 @@ export function configureApiRoutes(app: express.Application, deps: ServerDeps = 
         return res.status(400).json({ error: "PaymentIntent is missing creatorId metadata" });
       }
 
-      // Verify caller is either the paying fan or the claimed creator
-      let isAuthorized = metadata.fanId === uid;
-      if (!isAuthorized) {
-        const userSnap = await db.collection("users").doc(uid).get();
-        if (userSnap.exists && userSnap.data()?.claimedCreator?.id === creatorId) {
+      // Authorization:
+      // - Signed-in payment (metadata.fanId set): must be that fan or the claimed creator
+      // - Guest payment (no metadata.fanId): must be the claimed creator OR present matching Stripe client_secret
+      let isAuthorized = false;
+      if (uid) {
+        if (metadata.fanId && metadata.fanId === uid) {
           isAuthorized = true;
+        } else {
+          const userSnap = await db.collection("users").doc(uid).get();
+          if (userSnap.exists && userSnap.data()?.claimedCreator?.id === creatorId) {
+            isAuthorized = true;
+          }
         }
       }
+      if (
+        !isAuthorized &&
+        !metadata.fanId &&
+        typeof clientSecret === "string" &&
+        paymentIntent.client_secret &&
+        clientSecret === paymentIntent.client_secret
+      ) {
+        isAuthorized = true;
+      }
+
       if (!isAuthorized) {
-        return res.status(403).json({ error: "Forbidden: You are not authorized to confirm this payment" });
+        return res.status(uid ? 403 : 401).json({ error: "Forbidden: You are not authorized to confirm this payment" });
       }
 
       const verifiedCents =
@@ -1096,14 +1795,19 @@ export function configureApiRoutes(app: express.Application, deps: ServerDeps = 
 
   // Endpoint to get creator balance (public)
   app.get("/api/creators/:id/balance", async (req, res) => {
+    const creatorId = typeof req.params.id === "string" ? req.params.id.trim() : "";
+    if (!/^[A-Za-z0-9_-]{1,128}$/.test(creatorId)) {
+      return res.status(400).json({ error: "Invalid creator id" });
+    }
     try {
-      const creatorSnap = await db.collection("creators").doc(req.params.id).get();
+      const creatorSnap = await db.collection("creators").doc(creatorId).get();
       if (!creatorSnap.exists) {
         return res.json({ balance: 0 });
       }
       res.json({ balance: creatorSnap.data()?.balance || 0 });
     } catch (error: any) {
-      res.status(500).json({ error: error.message });
+      console.error("Error fetching creator balance:", error);
+      res.status(500).json({ error: "Failed to fetch creator balance" });
     }
   });
 
@@ -1170,6 +1874,53 @@ export function configureApiRoutes(app: express.Application, deps: ServerDeps = 
     } catch (error: any) {
       console.error("Stripe Onboarding Error:", error);
       res.status(500).json({ error: error.message });
+    }
+  });
+
+  // Sync Stripe Connect Express onboarding status directly from Stripe (avoids webhook delay after redirect)
+  app.get("/api/auth/stripe/status", requireAuth, payoutsReadLimiter, async (req: AuthenticatedRequest, res) => {
+    try {
+      const uid = req.authUser!.uid;
+      const userSnap = await db.collection("users").doc(uid).get();
+      const creatorId = userSnap.data()?.claimedCreator?.id;
+      if (!creatorId) {
+        return res.json({ linked: false, onboardingComplete: false, payoutsEnabled: false });
+      }
+
+      const creatorRef = db.collection("creators").doc(creatorId);
+      const creatorSnap = await creatorRef.get();
+      if (!creatorSnap.exists || creatorSnap.data()?.ownerUid !== uid) {
+        return res.status(403).json({ error: "Forbidden: You do not own this creator profile" });
+      }
+
+      const creatorData = creatorSnap.data() || {};
+      const accountId = creatorData.stripeConnectAccountId;
+      if (!accountId) {
+        return res.json({ linked: false, onboardingComplete: false, payoutsEnabled: false });
+      }
+
+      const account = await stripeProvider().accounts.retrieve(accountId);
+      const isComplete = Boolean(account.details_submitted);
+      const payoutsEnabled = Boolean(account.payouts_enabled);
+
+      if (isComplete && !creatorData.stripeOnboardingComplete) {
+        await creatorRef.set(
+          {
+            stripeOnboardingComplete: true,
+            lastUpdated: fieldValue.serverTimestamp(),
+          },
+          { merge: true }
+        );
+      }
+
+      res.json({
+        linked: true,
+        onboardingComplete: isComplete || Boolean(creatorData.stripeOnboardingComplete),
+        payoutsEnabled,
+      });
+    } catch (error: any) {
+      console.error("Stripe status sync error:", error);
+      res.status(500).json({ error: error.message || "Failed to check Stripe status" });
     }
   });
 
@@ -1322,7 +2073,13 @@ async function startServer() {
     }
   } else {
     const distPath = path.join(process.cwd(), "dist");
-    app.use(express.static(distPath));
+    app.use((req, res, next) => {
+      if (/\.(cjs|map)$/i.test(req.path)) {
+        return res.status(404).end();
+      }
+      next();
+    });
+    app.use(express.static(distPath, { dotfiles: "deny" }));
     app.use((req, res) => {
       res.sendFile(path.join(distPath, "index.html"));
     });

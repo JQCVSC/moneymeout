@@ -2,13 +2,11 @@ import React, { useState } from 'react';
 import { Page } from '../App';
 import { useAuth } from '../hooks/useAuth';
 import Logo from '../components/ui/Logo';
-import Input from '../components/ui/Input';
 import Button from '../components/ui/Button';
-import { searchCreators } from '../services/youtubeService';
 import { CreatorProfile } from '../types';
-import Spinner from '../components/ui/Spinner';
 import GoogleIcon from '../components/ui/GoogleIcon';
 import Footer from '../components/layout/Footer';
+import { ShieldCheck, CheckCircle2, RefreshCw } from 'lucide-react';
 
 interface SignUpPageProps {
   navigateTo: (page: Page) => void;
@@ -18,47 +16,69 @@ const SignUpPage: React.FC<SignUpPageProps> = ({ navigateTo }) => {
   const [isCreator, setIsCreator] = useState(true);
   const [error, setError] = useState('');
   const [isGoogleLoading, setIsGoogleLoading] = useState(false);
-  const { signInWithGoogle, user, isAuthenticated } = useAuth();
-  
-  const [searchQuery, setSearchQuery] = useState('');
-  const [isSearching, setIsSearching] = useState(false);
-  const [searchResults, setSearchResults] = useState<CreatorProfile[]>([]);
+  const [isClaiming, setIsClaiming] = useState(false);
+  const { signInWithGoogle, connectYouTubeWithGoogle, claimVerifiedChannel, user, isAuthenticated } = useAuth();
+
+  const [ownedChannels, setOwnedChannels] = useState<CreatorProfile[] | null>(null);
+  const [googleAccessToken, setGoogleAccessToken] = useState<string | null>(null);
   const [selectedCreator, setSelectedCreator] = useState<CreatorProfile | null>(null);
 
-  const handleChannelSearch = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!searchQuery.trim()) return;
-    setIsSearching(true);
-    setSelectedCreator(null);
+  const handleConnectYouTube = async () => {
     setError('');
-    const result = await searchCreators(searchQuery);
-    if (!result.isError) {
-      setSearchResults(result.creators);
-    } else {
-      setError('Could not perform search. Please check API keys.');
-    }
-    setIsSearching(false);
-  };
-  
-  const handleSelectCreator = (creator: CreatorProfile) => {
-      setSelectedCreator(creator);
-      setSearchResults([]);
-      setSearchQuery('');
-  };
-  
-  const handleGoogleSignUp = async () => {
-    if (isCreator && !selectedCreator) {
-        setError('Please find and select your YouTube channel before signing up with Google.');
+    setIsGoogleLoading(true);
+    setSelectedCreator(null);
+    setOwnedChannels(null);
+    try {
+      const result = await connectYouTubeWithGoogle();
+      if (!result.success) {
+        setError(result.error || 'Could not verify your YouTube channel with Google.');
         return;
+      }
+      const channels = result.channels || [];
+      setOwnedChannels(channels);
+      setGoogleAccessToken(result.googleAccessToken || null);
+      if (channels.length === 1) {
+        setSelectedCreator(channels[0]);
+      } else if (channels.length === 0) {
+        setError('No YouTube channel was found on this Google account. Sign in with the Google account that owns your channel.');
+      }
+    } catch (err: any) {
+      setError(err?.message || 'An unexpected error occurred during YouTube verification.');
+    } finally {
+      setIsGoogleLoading(false);
     }
+  };
+
+  const handleClaimChannel = async () => {
+    if (!selectedCreator || !googleAccessToken) {
+      setError('Please connect your YouTube account and select an owned channel first.');
+      return;
+    }
+    setError('');
+    setIsClaiming(true);
+    try {
+      const result = await claimVerifiedChannel(selectedCreator.id, googleAccessToken);
+      if (result.success) {
+        navigateTo('dashboard');
+      } else {
+        setError(result.error || 'Failed to claim your verified YouTube channel.');
+      }
+    } catch (err: any) {
+      setError(err?.message || 'An unexpected error occurred while claiming your channel.');
+    } finally {
+      setIsClaiming(false);
+    }
+  };
+
+  const handleFanGoogleSignUp = async () => {
     setError('');
     setIsGoogleLoading(true);
     try {
-      const result = await signInWithGoogle(isCreator ? (selectedCreator || undefined) : undefined);
+      const result = await signInWithGoogle();
       if (result.success) {
-          navigateTo('dashboard');
+        navigateTo('dashboard');
       } else {
-          setError(result.error || 'Could not complete Google sign-up. Please try again.');
+        setError(result.error || 'Could not complete Google sign-up. Please try again.');
       }
     } catch (err: any) {
       setError(err?.message || 'An unexpected error occurred. Please try again.');
@@ -102,21 +122,23 @@ const SignUpPage: React.FC<SignUpPageProps> = ({ navigateTo }) => {
           </div>
 
           <h1 className="font-heading text-2xl md:text-3xl font-black text-white text-center tracking-tight">
-            {isCreator ? 'Turn Views Into Value' : 'Support Your Favorites'}
+            {isCreator ? 'Verify & Claim Your Channel' : 'Track Your Creator Support'}
           </h1>
-          <p className="mt-2.5 text-base text-center text-slate-400 max-w-md mx-auto mb-8">
-            {isCreator ? 'Let your fans support you directly on Money Me Out.' : 'Join Money Me Out to communicate payments to creators.'}
+          <p className="mt-2.5 text-sm sm:text-base text-center text-slate-400 max-w-md mx-auto mb-8">
+            {isCreator
+              ? 'We verify channel ownership directly via Google OAuth & the YouTube API so fans know every dollar goes to the real you.'
+              : 'Optional for fans — you can tip any verified creator as a guest, or sign in to view your support history.'}
           </p>
           
           {isAuthenticated && user?.claimedCreator ? (
             <div className="text-center py-6 space-y-4">
               <div className="bg-emerald-500/10 border border-emerald-500/30 rounded-2xl p-5 text-left">
                 <p className="text-emerald-400 font-bold mb-1 flex items-center gap-2">
-                  <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse"></span>
-                  Already Signed In as Creator
+                  <CheckCircle2 className="w-4 h-4" />
+                  Verified Creator Account Active
                 </p>
                 <p className="text-slate-300 text-sm">
-                  You are signed in as <span className="text-white font-semibold">{user.name}</span> with claimed channel <span className="text-emerald-400 font-semibold">{user.claimedCreator.name}</span>.
+                  Signed in as <span className="text-white font-semibold">{user.name}</span> with verified channel <span className="text-emerald-400 font-semibold">{user.claimedCreator.name}</span> ({user.claimedCreator.handle}).
                 </p>
               </div>
               <Button 
@@ -127,138 +149,117 @@ const SignUpPage: React.FC<SignUpPageProps> = ({ navigateTo }) => {
                 Go to Creator Dashboard →
               </Button>
             </div>
-          ) : (
+          ) : isCreator ? (
             <div className="space-y-6">
-              {isAuthenticated && user && (
-                <div className="bg-white/5 border border-white/10 rounded-2xl p-4 text-xs sm:text-sm text-slate-300 flex items-center justify-between">
-                  <div>
-                    <span className="text-slate-400 block text-xs">Signed in as</span>
-                    <span className="text-white font-semibold">{user.name || user.email}</span>
+              {/* Step 1: Google OAuth + YouTube Ownership Proof */}
+              <div className="bg-emerald-500/5 border border-emerald-500/20 rounded-2xl p-4 flex items-start gap-3">
+                <ShieldCheck className="w-5 h-5 text-emerald-400 flex-shrink-0 mt-0.5" />
+                <div className="text-xs text-slate-300 leading-relaxed">
+                  <span className="font-bold text-white block mb-0.5">Cryptographic Channel Verification</span>
+                  Sign in with the Google account that manages your YouTube channel. We request read-only YouTube access solely to verify channel ownership—we can never post or edit your channel.
+                </div>
+              </div>
+
+              {!ownedChannels || ownedChannels.length === 0 ? (
+                <div className="space-y-4">
+                  {error && <p className="text-sm text-red-400 bg-red-500/10 border border-red-500/20 p-3.5 rounded-xl text-center">{error}</p>}
+                  <Button
+                    onClick={handleConnectYouTube}
+                    variant="secondary"
+                    className="w-full !py-4 !text-base !font-bold rounded-xl shadow-lg !bg-white hover:!bg-slate-100 !text-black hover:scale-[1.01] active:scale-95 transition-all"
+                    isLoading={isGoogleLoading}
+                  >
+                    <GoogleIcon className="w-5 h-5 mr-3" />
+                    Verify YouTube Channel with Google
+                  </Button>
+                </div>
+              ) : (
+                <div className="space-y-5">
+                  <div className="flex items-center justify-between border-b border-white/10 pb-2.5">
+                    <span className="text-xs sm:text-sm font-bold uppercase tracking-wider text-emerald-400 flex items-center gap-2">
+                      <CheckCircle2 className="w-4 h-4" />
+                      {ownedChannels.length === 1 ? 'Verified Channel Found' : 'Select Your Owned Channel'}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleConnectYouTube}
+                      className="inline-flex items-center gap-1.5 text-xs text-slate-400 hover:text-white transition-colors"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      Switch Google Account
+                    </button>
                   </div>
-                  <span className="text-xs font-semibold text-emerald-400 bg-emerald-500/10 px-2.5 py-1 rounded-full border border-emerald-500/20">
-                    Account Ready
-                  </span>
+
+                  <div className="space-y-2 max-h-64 overflow-y-auto">
+                    {ownedChannels.map((channel) => {
+                      const isSelected = selectedCreator?.id === channel.id;
+                      return (
+                        <button
+                          key={channel.id}
+                          type="button"
+                          onClick={() => setSelectedCreator(channel)}
+                          className={`w-full flex items-center gap-3.5 p-4 rounded-2xl text-left transition-all border ${
+                            isSelected
+                              ? 'bg-emerald-500/15 border-emerald-500/50 shadow-md shadow-emerald-500/10'
+                              : 'bg-white/5 border-white/10 hover:bg-white/10'
+                          }`}
+                        >
+                          <img
+                            src={channel.avatarUrl}
+                            className="w-12 h-12 rounded-full object-cover flex-shrink-0 ring-2 ring-emerald-500/40 bg-slate-800"
+                            alt=""
+                            referrerPolicy="no-referrer"
+                          />
+                          <div className="truncate flex-grow">
+                            <p className="font-bold text-white text-base truncate">{channel.name}</p>
+                            <p className="text-xs text-emerald-400 font-medium">{channel.handle}</p>
+                            <p className="text-xs text-slate-400 mt-0.5">
+                              {Number(channel.subscribers || 0).toLocaleString()} subscribers
+                            </p>
+                          </div>
+                          {isSelected && (
+                            <span className="text-xs font-black text-black bg-emerald-400 px-2.5 py-1 rounded-full">
+                              Selected
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {error && <p className="text-sm text-red-400 bg-red-500/10 border border-red-500/20 p-3.5 rounded-xl text-center">{error}</p>}
+
+                  <Button
+                    onClick={handleClaimChannel}
+                    variant="success"
+                    className="w-full !py-4 !text-base !font-black !rounded-xl shadow-lg shadow-emerald-500/20 !bg-emerald-500 hover:!bg-emerald-400 !text-black active:scale-95 transition-all"
+                    isLoading={isClaiming}
+                    disabled={!selectedCreator}
+                  >
+                    Claim Verified Channel →
+                  </Button>
                 </div>
               )}
-
-              {/* Step 1: Claim Channel (Only for Creators) */}
-              {isCreator && (
-                <fieldset className="space-y-3">
-                    <div className="flex items-center justify-between border-b border-white/10 pb-2.5">
-                      <legend className="text-xs sm:text-sm font-bold uppercase tracking-wider text-slate-300 flex items-center gap-2">
-                        <span className={`w-5 h-5 rounded-full flex items-center justify-center text-xs font-black ${selectedCreator ? 'bg-emerald-500 text-black' : 'bg-white/10 text-white'}`}>
-                          {selectedCreator ? '✓' : '1'}
-                        </span>
-                        Find Your Channel
-                      </legend>
-                      {selectedCreator && (
-                        <span className="text-xs font-semibold text-emerald-400 bg-emerald-500/10 px-2.5 py-0.5 rounded-full border border-emerald-500/20">
-                          Channel Linked
-                        </span>
-                      )}
-                    </div>
-                    
-                    {selectedCreator ? (
-                        <div className="bg-emerald-500/10 border border-emerald-500/30 rounded-2xl p-4 sm:p-5 text-center relative overflow-hidden">
-                            <div className="flex items-center gap-3 justify-center">
-                                <img src={selectedCreator.avatarUrl} className="w-12 h-12 rounded-full ring-2 ring-emerald-500/50 object-cover bg-slate-800" alt="" referrerPolicy="no-referrer" />
-                                <div className="text-left">
-                                  <span className="font-bold text-white text-lg block leading-tight">{selectedCreator.name}</span>
-                                  <span className="text-xs text-emerald-400 font-medium">{selectedCreator.handle}</span>
-                                </div>
-                            </div>
-                            <button 
-                              type="button" 
-                              onClick={() => setSelectedCreator(null)} 
-                              className="text-xs text-slate-400 hover:text-white hover:underline mt-3 inline-block transition-colors"
-                            >
-                              ← Select a different channel
-                            </button>
-                        </div>
-                    ) : (
-                        <>
-                        <p className="text-xs text-slate-400">Search by your channel name or @handle to link your page.</p>
-                        <form onSubmit={handleChannelSearch} className="flex gap-2">
-                            <Input 
-                              value={searchQuery} 
-                              onChange={e => setSearchQuery(e.target.value)} 
-                              placeholder="e.g. MKBHD or @mkbhd" 
-                              className="!rounded-xl !py-3 !px-4 !bg-slate-900/90 !border-white/10 !text-white placeholder:!text-slate-500 focus:!border-emerald-400 focus:!ring-emerald-400 text-sm sm:text-base" 
-                            />
-                            <Button 
-                              type="submit" 
-                              variant="secondary" 
-                              className="!px-5 !py-3 !rounded-xl !bg-emerald-500 hover:!bg-emerald-400 !text-black !font-bold flex-shrink-0 active:scale-95 transition-all shadow-md shadow-emerald-500/20" 
-                              isLoading={isSearching}
-                            >
-                              Search
-                            </Button>
-                        </form>
-                        </>
-                    )}
-                </fieldset>
-              )}
-
-              {isCreator && isSearching ? (
-                  <div className="py-6 flex justify-center"><Spinner /></div>
-              ) : isCreator && searchResults.length > 0 && !selectedCreator && (
-                  <div className="space-y-1.5 max-h-64 overflow-y-auto p-2 bg-[#101626] border border-white/10 rounded-2xl no-scrollbar">
-                      <p className="text-xs font-semibold text-slate-400 px-3 py-1 uppercase tracking-wider">Select your channel:</p>
-                      {searchResults.map(creator => (
-                          <button 
-                            type="button" 
-                            key={creator.id} 
-                            onClick={() => handleSelectCreator(creator)} 
-                            className="w-full flex items-center gap-3 p-3 rounded-xl hover:bg-white/5 text-left transition-all group border border-transparent hover:border-white/10"
-                          >
-                             <img src={creator.avatarUrl} className="w-11 h-11 rounded-full object-cover flex-shrink-0 ring-1 ring-white/10 group-hover:ring-emerald-400/50 transition-all" alt="" referrerPolicy="no-referrer" />
-                             <div className="truncate flex-grow">
-                              <p className="font-bold text-white text-sm truncate group-hover:text-emerald-400 transition-colors">{creator.name}</p>
-                              <p className="text-xs text-slate-400">{creator.handle}</p>
-                             </div>
-                             <span className="text-xs font-bold text-emerald-400 opacity-0 group-hover:opacity-100 transition-opacity bg-emerald-500/10 px-2.5 py-1 rounded-lg">
-                               Select →
-                             </span>
-                          </button>
-                      ))}
-                  </div>
-              )}
-
-              {/* Step 2: Account Info */}
-              <fieldset className="space-y-3 pt-2">
-                  <div className="flex items-center justify-between border-b border-white/10 pb-2.5">
-                    <legend className="text-xs sm:text-sm font-bold uppercase tracking-wider text-slate-300 flex items-center gap-2">
-                      <span className="w-5 h-5 rounded-full bg-white/10 text-white flex items-center justify-center text-xs font-black">
-                        {isCreator ? '2' : '1'}
-                      </span>
-                      {isCreator ? 'Create Your Account' : 'Sign Up'}
-                    </legend>
-                  </div>
-
-                   <div className="space-y-4">
-                      {isCreator && !selectedCreator && (
-                        <p className="text-xs text-slate-400 italic">
-                          👆 First find and select your YouTube channel above to enable Google sign-up.
-                        </p>
-                      )}
-                      {error && <p className="text-sm text-red-400 bg-red-500/10 border border-red-500/20 p-3 rounded-xl text-center">{error}</p>}
-                      <Button 
-                        onClick={handleGoogleSignUp} 
-                        variant="secondary" 
-                        className={`w-full !py-4 !text-base !font-bold rounded-xl shadow-lg transition-all ${
-                          isCreator && !selectedCreator 
-                            ? '!bg-white/20 !text-slate-400 cursor-not-allowed opacity-60' 
-                            : '!bg-white hover:!bg-slate-100 !text-black hover:scale-[1.01] active:scale-95'
-                        }`} 
-                        isLoading={isGoogleLoading} 
-                        disabled={isCreator && !selectedCreator}
-                      >
-                          <GoogleIcon className="w-5 h-5 mr-3" />
-                          {isAuthenticated ? 'Link Channel with Google' : 'Sign up with Google'}
-                      </Button>
-                   </div>
-              </fieldset>
-
+            </div>
+          ) : (
+            <div className="space-y-4">
+              {error && <p className="text-sm text-red-400 bg-red-500/10 border border-red-500/20 p-3 rounded-xl text-center">{error}</p>}
+              <Button 
+                onClick={handleFanGoogleSignUp} 
+                variant="secondary" 
+                className="w-full !py-4 !text-base !font-bold rounded-xl shadow-lg !bg-white hover:!bg-slate-100 !text-black hover:scale-[1.01] active:scale-95 transition-all" 
+                isLoading={isGoogleLoading}
+              >
+                <GoogleIcon className="w-5 h-5 mr-3" />
+                Sign up with Google
+              </Button>
+              <button
+                type="button"
+                onClick={() => navigateTo('search')}
+                className="w-full text-center text-xs text-slate-400 hover:text-emerald-400 transition-colors pt-1"
+              >
+                Or skip sign-up and support creators as a guest →
+              </button>
             </div>
           )}
         </div>
